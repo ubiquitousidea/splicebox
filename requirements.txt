@@ -1,0 +1,9 @@
+fastapi
+uvicorn[standard]
+python-multipart
+numpy
+pillow
+scikit-learn
+onnxruntime
+pytest
+httpx

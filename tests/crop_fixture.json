@@ -1,0 +1,35 @@
+{
+  "cases": [
+    {"note": "default, wide source into 9:16",
+     "src": [1920, 1080], "aspect": 0.5625, "keys": [], "t": 0},
+    {"note": "default, tall source into 16:9",
+     "src": [1080, 1920], "aspect": 1.7777777777777777, "keys": [], "t": 0},
+    {"note": "default, same aspect",
+     "src": [1920, 1080], "aspect": 1.7777777777777777, "keys": [], "t": 3},
+    {"note": "hold before first key",
+     "src": [1920, 1080], "aspect": 1, "t": 0.2,
+     "keys": [{"t": 1, "cx": 0.3, "cy": 0.5, "h": 0.5}, {"t": 3, "cx": 0.7, "cy": 0.5, "h": 0.8}]},
+    {"note": "midway between keys",
+     "src": [1920, 1080], "aspect": 1, "t": 2,
+     "keys": [{"t": 1, "cx": 0.3, "cy": 0.5, "h": 0.5}, {"t": 3, "cx": 0.7, "cy": 0.5, "h": 0.8}]},
+    {"note": "hold after last key, keys unsorted",
+     "src": [1920, 1080], "aspect": 1, "t": 9,
+     "keys": [{"t": 3, "cx": 0.7, "cy": 0.5, "h": 0.8}, {"t": 1, "cx": 0.3, "cy": 0.5, "h": 0.5}]},
+    {"note": "clamped into the corner",
+     "src": [1920, 1080], "aspect": 1.7777777777777777, "t": 0,
+     "keys": [{"t": 0, "cx": 0.0, "cy": 1.0, "h": 0.5}]},
+    {"note": "too tall is capped at the source",
+     "src": [1000, 1000], "aspect": 2, "t": 0,
+     "keys": [{"t": 0, "cx": 0.5, "cy": 0.5, "h": 3}]}
+  ],
+  "expected": [
+    [656.25, 0, 607.5, 1080],
+    [0, 656.25, 1080, 607.5],
+    [0, 0, 1920, 1080],
+    [306, 270, 540, 540],
+    [609, 189, 702, 702],
+    [912, 108, 864, 864],
+    [0, 540, 960, 540],
+    [0, 250, 1000, 500]
+  ]
+}

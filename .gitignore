@@ -1,0 +1,107 @@
+# ---------------------------------------------------------------
+# Python
+# ---------------------------------------------------------------
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# Packaging / build
+build/
+dist/
+*.egg-info/
+*.egg
+.eggs/
+wheels/
+pip-wheel-metadata/
+MANIFEST
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+.python-version
+
+# Testing / coverage
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+.tox/
+.nox/
+coverage.xml
+*.cover
+
+# Type checkers / linters
+.mypy_cache/
+.pyre/
+.pytype/
+.ruff_cache/
+.dmypy.json
+
+# Jupyter
+.ipynb_checkpoints/
+
+# ---------------------------------------------------------------
+# SQLite
+# ---------------------------------------------------------------
+*.sqlite
+*.sqlite3
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite3-journal
+*.sqlite3-wal
+*.sqlite3-shm
+
+# ---------------------------------------------------------------
+# Media & generated files (source footage, renders, caches)
+# ---------------------------------------------------------------
+# splicebox keeps its database, originals, proxies, caches, model weights
+# and exports under data/
+data/
+*.onnx
+media/
+uploads/
+renders/
+exports/
+thumbnails/
+proxies/
+cache/
+*.tmp
+
+# ---------------------------------------------------------------
+# Frontend tooling (if a JS build step is added)
+# ---------------------------------------------------------------
+node_modules/
+.parcel-cache/
+.vite/
+
+# ---------------------------------------------------------------
+# Environment & secrets
+# ---------------------------------------------------------------
+.env
+.env.*
+!.env.example
+
+# ---------------------------------------------------------------
+# Logs
+# ---------------------------------------------------------------
+*.log
+logs/
+
+# ---------------------------------------------------------------
+# Editors / OS
+# ---------------------------------------------------------------
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db

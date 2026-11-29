@@ -1,0 +1,361 @@
+"""SQLite persistence: source media, clips cut from it, timelines built from clips.
+
+Layout follows picky's db.py: one module-level schema run idempotently at
+startup, a short-lived connection per call, and rows handed out as dicts.
+`DATA_DIR` can be redirected with SPLICEBOX_DATA (the tests do this) so a test
+run never touches the real library.
+"""
+
+import os
+import sqlite3
+from datetime import datetime, timezone
+from pathlib import Path
+
+DATA_DIR = Path(
+    os.environ.get("SPLICEBOX_DATA")
+    or Path(__file__).resolve().parent.parent / "data"
+)
+ORIGINALS_DIR = DATA_DIR / "originals"
+PROXIES_DIR = DATA_DIR / "proxies"
+CACHE_DIR = DATA_DIR / "cache"
+MODELS_DIR = DATA_DIR / "models"
+EXPORTS_DIR = DATA_DIR / "exports"
+DB_PATH = DATA_DIR / "splicebox.db"
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS sources (
+  id INTEGER PRIMARY KEY,
+  kind TEXT NOT NULL CHECK (kind IN ('video', 'image')),
+  name TEXT NOT NULL,
+  path TEXT NOT NULL,          -- relative to DATA_DIR
+  proxy_path TEXT,             -- relative to DATA_DIR; NULL = original is browser-safe
+  proxy_state TEXT NOT NULL DEFAULT 'none', -- none | pending | ready | error
+  width INTEGER NOT NULL,
+  height INTEGER NOT NULL,
+  duration REAL NOT NULL,      -- seconds; 0 for images
+  fps REAL NOT NULL,           -- 0 for images
+  has_audio INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS clips (
+  id INTEGER PRIMARY KEY,
+  source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  in_t REAL NOT NULL,
+  out_t REAL NOT NULL,
+  thumb_path TEXT,             -- relative to DATA_DIR
+  embedding BLOB,              -- float32 unit CLIP vector; NULL = not embedded yet
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS clips_source ON clips(source_id);
+CREATE TABLE IF NOT EXISTS timelines (
+  id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL,
+  aspect_w INTEGER NOT NULL,
+  aspect_h INTEGER NOT NULL,
+  height INTEGER NOT NULL,
+  fps REAL NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS timeline_items (
+  id INTEGER PRIMARY KEY,
+  timeline_id INTEGER NOT NULL REFERENCES timelines(id) ON DELETE CASCADE,
+  clip_id INTEGER NOT NULL REFERENCES clips(id) ON DELETE CASCADE,
+  position INTEGER NOT NULL,
+  xfade_in REAL NOT NULL DEFAULT 0  -- cross-fade with the previous item; 0 = cut
+);
+CREATE INDEX IF NOT EXISTS timeline_items_timeline ON timeline_items(timeline_id);
+-- Crop keys hang off the timeline *item*, not the clip: the crop's aspect is
+-- the timeline's, so the same clip on two timelines needs two crops.
+CREATE TABLE IF NOT EXISTS crop_keys (
+  id INTEGER PRIMARY KEY,
+  item_id INTEGER NOT NULL REFERENCES timeline_items(id) ON DELETE CASCADE,
+  t REAL NOT NULL,   -- seconds from the item's own start
+  cx REAL NOT NULL,  -- centre, fraction of source width
+  cy REAL NOT NULL,  -- centre, fraction of source height
+  h REAL NOT NULL    -- height, fraction of source height
+);
+CREATE INDEX IF NOT EXISTS crop_keys_item ON crop_keys(item_id);
+CREATE TABLE IF NOT EXISTS projections (
+  method TEXT PRIMARY KEY,
+  fingerprint TEXT NOT NULL,
+  coords BLOB NOT NULL,        -- float32 (n, 3), in the order the fit was given
+  created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS exports (
+  id INTEGER PRIMARY KEY,
+  timeline_id INTEGER NOT NULL REFERENCES timelines(id) ON DELETE CASCADE,
+  state TEXT NOT NULL,         -- running | done | error
+  done INTEGER NOT NULL DEFAULT 0,
+  total INTEGER NOT NULL DEFAULT 0,
+  path TEXT,
+  error TEXT,
+  created_at TEXT NOT NULL
+);
+"""
+
+
+def now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def init() -> None:
+    for d in (DATA_DIR, ORIGINALS_DIR, PROXIES_DIR, CACHE_DIR, MODELS_DIR, EXPORTS_DIR):
+        d.mkdir(parents=True, exist_ok=True)
+    with connect() as conn:
+        conn.executescript(SCHEMA)
+
+
+def connect() -> sqlite3.Connection:
+    conn = sqlite3.connect(DB_PATH, timeout=30)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    return conn
+
+
+def _one(sql: str, args=()) -> dict | None:
+    with connect() as conn:
+        row = conn.execute(sql, args).fetchone()
+    return dict(row) if row else None
+
+
+def _all(sql: str, args=()) -> list[dict]:
+    with connect() as conn:
+        return [dict(r) for r in conn.execute(sql, args)]
+
+
+def _exec(sql: str, args=()) -> int:
+    with connect() as conn:
+        return conn.execute(sql, args).lastrowid
+
+
+# ---------- sources ----------
+
+def add_source(**f) -> int:
+    return _exec(
+        "INSERT INTO sources (kind, name, path, proxy_path, proxy_state, width, height,"
+        " duration, fps, has_audio, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        (f["kind"], f["name"], f["path"], f.get("proxy_path"), f.get("proxy_state", "none"),
+         f["width"], f["height"], f["duration"], f["fps"], int(f["has_audio"]), now()),
+    )
+
+
+def get_source(source_id: int) -> dict | None:
+    return _one("SELECT * FROM sources WHERE id = ?", (source_id,))
+
+
+def list_sources() -> list[dict]:
+    return _all(
+        "SELECT s.*, (SELECT COUNT(*) FROM clips c WHERE c.source_id = s.id) AS clip_count"
+        " FROM sources s ORDER BY s.id DESC"
+    )
+
+
+def set_proxy(source_id: int, state: str, proxy_path: str | None = None) -> None:
+    _exec(
+        "UPDATE sources SET proxy_state = ?, proxy_path = COALESCE(?, proxy_path) WHERE id = ?",
+        (state, proxy_path, source_id),
+    )
+
+
+def delete_source(source_id: int) -> None:
+    _exec("DELETE FROM sources WHERE id = ?", (source_id,))
+
+
+# ---------- clips ----------
+
+_CLIP_COLS = (
+    "c.id, c.source_id, c.name, c.in_t, c.out_t, c.thumb_path, c.created_at,"
+    " c.embedding IS NOT NULL AS embedded, s.kind, s.width, s.height, s.has_audio"
+)
+
+
+def add_clip(source_id: int, name: str, in_t: float, out_t: float) -> int:
+    return _exec(
+        "INSERT INTO clips (source_id, name, in_t, out_t, created_at) VALUES (?,?,?,?,?)",
+        (source_id, name, in_t, out_t, now()),
+    )
+
+
+def get_clip(clip_id: int) -> dict | None:
+    return _one(
+        f"SELECT {_CLIP_COLS} FROM clips c JOIN sources s ON s.id = c.source_id WHERE c.id = ?",
+        (clip_id,),
+    )
+
+
+def list_clips(source_id: int | None = None) -> list[dict]:
+    if source_id is None:
+        return _all(f"SELECT {_CLIP_COLS} FROM clips c JOIN sources s ON s.id = c.source_id ORDER BY c.id")
+    return _all(
+        f"SELECT {_CLIP_COLS} FROM clips c JOIN sources s ON s.id = c.source_id"
+        " WHERE c.source_id = ? ORDER BY c.in_t",
+        (source_id,),
+    )
+
+
+def update_clip(clip_id: int, **fields) -> None:
+    allowed = {"name", "in_t", "out_t", "thumb_path"}
+    sets = {k: v for k, v in fields.items() if k in allowed}
+    if not sets:
+        return
+    # A changed range changes what the clip depicts, so its vector is stale.
+    stale = ", embedding = NULL" if {"in_t", "out_t"} & sets.keys() else ""
+    cols = ", ".join(f"{k} = ?" for k in sets)
+    _exec(f"UPDATE clips SET {cols}{stale} WHERE id = ?", (*sets.values(), clip_id))
+
+
+def delete_clip(clip_id: int) -> None:
+    _exec("DELETE FROM clips WHERE id = ?", (clip_id,))
+
+
+def get_clip_embeddings() -> dict[int, bytes]:
+    rows = _all("SELECT id, embedding FROM clips WHERE embedding IS NOT NULL")
+    return {r["id"]: r["embedding"] for r in rows}
+
+
+def set_clip_embedding(clip_id: int, blob: bytes | None) -> None:
+    _exec("UPDATE clips SET embedding = ? WHERE id = ?", (blob, clip_id))
+
+
+# ---------- timelines ----------
+
+def add_timeline(name: str, aspect_w: int, aspect_h: int, height: int, fps: float) -> int:
+    t = now()
+    return _exec(
+        "INSERT INTO timelines (name, aspect_w, aspect_h, height, fps, created_at, updated_at)"
+        " VALUES (?,?,?,?,?,?,?)",
+        (name, aspect_w, aspect_h, height, fps, t, t),
+    )
+
+
+def get_timeline(timeline_id: int) -> dict | None:
+    return _one("SELECT * FROM timelines WHERE id = ?", (timeline_id,))
+
+
+def list_timelines() -> list[dict]:
+    return _all("SELECT * FROM timelines ORDER BY updated_at DESC")
+
+
+def update_timeline(timeline_id: int, **fields) -> None:
+    allowed = {"name", "aspect_w", "aspect_h", "height", "fps"}
+    sets = {k: v for k, v in fields.items() if k in allowed}
+    cols = ", ".join(f"{k} = ?" for k in sets)
+    prefix = f"{cols}, " if cols else ""
+    _exec(
+        f"UPDATE timelines SET {prefix}updated_at = ? WHERE id = ?",
+        (*sets.values(), now(), timeline_id),
+    )
+
+
+def delete_timeline(timeline_id: int) -> None:
+    _exec("DELETE FROM timelines WHERE id = ?", (timeline_id,))
+
+
+def get_items(timeline_id: int) -> list[dict]:
+    """The timeline's items in order, each joined with its clip and source."""
+    rows = _all(
+        "SELECT i.id, i.clip_id, i.position, i.xfade_in, c.name, c.in_t, c.out_t,"
+        " c.thumb_path, c.source_id, s.kind, s.width, s.height, s.has_audio"
+        " FROM timeline_items i JOIN clips c ON c.id = i.clip_id"
+        " JOIN sources s ON s.id = c.source_id"
+        " WHERE i.timeline_id = ? ORDER BY i.position",
+        (timeline_id,),
+    )
+    keys = _all(
+        "SELECT k.item_id, k.t, k.cx, k.cy, k.h FROM crop_keys k"
+        " JOIN timeline_items i ON i.id = k.item_id WHERE i.timeline_id = ? ORDER BY k.t",
+        (timeline_id,),
+    )
+    by_item: dict[int, list] = {}
+    for k in keys:
+        by_item.setdefault(k.pop("item_id"), []).append(k)
+    for r in rows:
+        r["crop_keys"] = by_item.get(r["id"], [])
+    return rows
+
+
+def replace_items(timeline_id: int, items: list[dict]) -> None:
+    """Make the timeline's item list exactly `items`, in order.
+
+    Each entry is `{clip_id, xfade_in, id?}`. An entry carrying the `id` of an
+    existing item keeps that row (and so its crop keys); everything else on the
+    timeline is deleted and new entries are inserted. One transaction, so a
+    reorder never shows a half-written list.
+    """
+    with connect() as conn:
+        existing = {
+            r["id"] for r in conn.execute(
+                "SELECT id FROM timeline_items WHERE timeline_id = ?", (timeline_id,)
+            )
+        }
+        keep = {it["id"] for it in items if it.get("id") in existing}
+        for gone in existing - keep:
+            conn.execute("DELETE FROM timeline_items WHERE id = ?", (gone,))
+        for pos, it in enumerate(items):
+            if it.get("id") in keep:
+                conn.execute(
+                    "UPDATE timeline_items SET position = ?, xfade_in = ? WHERE id = ?",
+                    (pos, it["xfade_in"], it["id"]),
+                )
+            else:
+                conn.execute(
+                    "INSERT INTO timeline_items (timeline_id, clip_id, position, xfade_in)"
+                    " VALUES (?,?,?,?)",
+                    (timeline_id, it["clip_id"], pos, it["xfade_in"]),
+                )
+        conn.execute("UPDATE timelines SET updated_at = ? WHERE id = ?", (now(), timeline_id))
+
+
+def get_item(item_id: int) -> dict | None:
+    return _one("SELECT * FROM timeline_items WHERE id = ?", (item_id,))
+
+
+def replace_crop_keys(item_id: int, keys: list[dict]) -> None:
+    with connect() as conn:
+        conn.execute("DELETE FROM crop_keys WHERE item_id = ?", (item_id,))
+        conn.executemany(
+            "INSERT INTO crop_keys (item_id, t, cx, cy, h) VALUES (?,?,?,?,?)",
+            [(item_id, k["t"], k["cx"], k["cy"], k["h"]) for k in keys],
+        )
+
+
+# ---------- projections (see projection.projected) ----------
+
+def get_projection(method: str) -> dict | None:
+    return _one("SELECT fingerprint, coords FROM projections WHERE method = ?", (method,))
+
+
+def set_projection(method: str, fingerprint: str, coords: bytes) -> None:
+    _exec(
+        "INSERT OR REPLACE INTO projections (method, fingerprint, coords, created_at)"
+        " VALUES (?,?,?,?)",
+        (method, fingerprint, coords, now()),
+    )
+
+
+# ---------- exports ----------
+
+def add_export(timeline_id: int) -> int:
+    return _exec(
+        "INSERT INTO exports (timeline_id, state, created_at) VALUES (?, 'running', ?)",
+        (timeline_id, now()),
+    )
+
+
+def update_export(export_id: int, **fields) -> None:
+    allowed = {"state", "done", "total", "path", "error"}
+    sets = {k: v for k, v in fields.items() if k in allowed}
+    cols = ", ".join(f"{k} = ?" for k in sets)
+    _exec(f"UPDATE exports SET {cols} WHERE id = ?", (*sets.values(), export_id))
+
+
+def get_export(export_id: int) -> dict | None:
+    return _one("SELECT * FROM exports WHERE id = ?", (export_id,))
+
+
+def list_exports(timeline_id: int) -> list[dict]:
+    return _all(
+        "SELECT * FROM exports WHERE timeline_id = ? ORDER BY id DESC", (timeline_id,)
+    )

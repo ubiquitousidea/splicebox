@@ -1,0 +1,430 @@
+"""splicebox HTTP API, and the static front end in web/.
+
+Run with:  .venv/bin/uvicorn server.main:app --reload
+"""
+
+import shutil
+import uuid
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+import numpy as np
+from fastapi import FastAPI, HTTPException, UploadFile
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from . import crop, db, embed_job, jobs, media, projection, render, timing
+
+WEB_DIR = Path(__file__).resolve().parent.parent / "web"
+IMAGE_CLIP_SECONDS = 4.0
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    db.init()
+    jobs.recover()
+    # Re-queue proxies a restart interrupted.
+    for s in db.list_sources():
+        if s["proxy_state"] == "pending":
+            media.queue_proxy(s["id"])
+    yield
+
+
+app = FastAPI(title="splicebox", lifespan=lifespan)
+
+
+def _404(what: str):
+    raise HTTPException(404, f"{what} not found")
+
+
+# ---------- sources ----------
+
+def _source_out(s: dict) -> dict:
+    s = dict(s)
+    s.pop("path", None)
+    s.pop("proxy_path", None)
+    s["playable"] = s["kind"] == "image" or s["proxy_state"] in ("none", "ready")
+    return s
+
+
+@app.get("/api/sources")
+def list_sources():
+    return [_source_out(s) for s in db.list_sources()]
+
+
+@app.get("/api/sources/{source_id}")
+def get_source(source_id: int):
+    s = db.get_source(source_id) or _404("source")
+    out = _source_out(s)
+    out["clip_count"] = len(db.list_clips(source_id))
+    return out
+
+
+@app.post("/api/sources")
+def upload_sources(files: list[UploadFile]):
+    created = []
+    for f in files:
+        name = Path(f.filename or "upload").name
+        dest = db.ORIGINALS_DIR / f"{uuid.uuid4().hex}{Path(name).suffix.lower()}"
+        with dest.open("wb") as out:
+            shutil.copyfileobj(f.file, out)
+        try:
+            info = media.probe(dest)
+        except media.MediaError as exc:
+            dest.unlink(missing_ok=True)
+            raise HTTPException(400, f"{name}: {exc}")
+        safe = info.pop("browser_safe")
+        source_id = db.add_source(name=name, path=media.rel_path(dest), **info)
+        if not safe:
+            media.queue_proxy(source_id)
+        if info["kind"] == "image":
+            # A still has no in/out to mark, so it becomes a clip straight away.
+            _create_clip(source_id, Path(name).stem, 0.0, IMAGE_CLIP_SECONDS)
+        created.append(get_source(source_id))
+    return created
+
+
+@app.delete("/api/sources/{source_id}")
+def delete_source(source_id: int):
+    s = db.get_source(source_id) or _404("source")
+    clips = db.list_clips(source_id)
+    db.delete_source(source_id)
+    for rel in [s["path"], s["proxy_path"], *[c["thumb_path"] for c in clips]]:
+        if rel:
+            media.abs_path(rel).unlink(missing_ok=True)
+    for strip in (db.CACHE_DIR / "filmstrips").glob(f"{source_id}_*.jpg"):
+        strip.unlink(missing_ok=True)
+    return {"ok": True}
+
+
+@app.get("/api/sources/{source_id}/media")
+def source_media(source_id: int):
+    s = db.get_source(source_id) or _404("source")
+    path = media.playable_path(s)
+    if path is None:
+        raise HTTPException(409, f"proxy is {s['proxy_state']}")
+    return FileResponse(path)
+
+
+@app.get("/api/sources/{source_id}/filmstrip")
+def filmstrip_meta(source_id: int, n: int = 40):
+    s = db.get_source(source_id) or _404("source")
+    try:
+        _, meta = media.filmstrip(s, n)
+    except media.MediaError as exc:
+        raise HTTPException(500, str(exc))
+    meta["url"] = f"/api/sources/{source_id}/filmstrip.jpg?n={meta['n']}"
+    return meta
+
+
+@app.get("/api/sources/{source_id}/filmstrip.jpg")
+def filmstrip_image(source_id: int, n: int = 40):
+    s = db.get_source(source_id) or _404("source")
+    path, _ = media.filmstrip(s, n)
+    return FileResponse(path, media_type="image/jpeg")
+
+
+# ---------- clips ----------
+
+class ClipIn(BaseModel):
+    source_id: int
+    in_t: float
+    out_t: float
+    name: str | None = None
+
+
+class ClipPatch(BaseModel):
+    name: str | None = None
+    in_t: float | None = None
+    out_t: float | None = None
+
+
+def _clip_out(c: dict) -> dict:
+    c = dict(c)
+    c.pop("thumb_path", None)
+    c["duration"] = c["out_t"] - c["in_t"]
+    c["embedded"] = bool(c["embedded"])
+    c["thumb_url"] = f"/api/clips/{c['id']}/thumb.jpg"
+    return c
+
+
+def _validate_range(src: dict, in_t: float, out_t: float) -> None:
+    if src["kind"] == "image":
+        if not (in_t == 0 and out_t > 0):
+            raise HTTPException(400, "an image clip runs from 0 to its duration")
+        return
+    if not (0 <= in_t < out_t <= src["duration"] + 1e-3):
+        raise HTTPException(400, f"need 0 ≤ in < out ≤ {src['duration']:.3f}")
+
+
+def _create_clip(source_id: int, name: str, in_t: float, out_t: float) -> dict:
+    clip_id = db.add_clip(source_id, name, in_t, out_t)
+    clip = db.get_clip(clip_id)
+    try:
+        db.update_clip(clip_id, thumb_path=media.write_clip_thumb(clip, db.get_source(source_id)))
+    except media.MediaError as exc:
+        print(f"splicebox: no thumbnail for clip {clip_id}: {exc}")
+    embed_job.start()
+    return _clip_out(db.get_clip(clip_id))
+
+
+@app.get("/api/clips")
+def list_clips(source_id: int | None = None):
+    return [_clip_out(c) for c in db.list_clips(source_id)]
+
+
+@app.post("/api/clips")
+def create_clip(body: ClipIn):
+    src = db.get_source(body.source_id) or _404("source")
+    _validate_range(src, body.in_t, body.out_t)
+    n = len(db.list_clips(body.source_id)) + 1
+    name = body.name or f"{Path(src['name']).stem} #{n}"
+    return _create_clip(body.source_id, name, body.in_t, body.out_t)
+
+
+@app.patch("/api/clips/{clip_id}")
+def patch_clip(clip_id: int, body: ClipPatch):
+    clip = db.get_clip(clip_id) or _404("clip")
+    fields = body.model_dump(exclude_none=True)
+    if "in_t" in fields or "out_t" in fields:
+        src = db.get_source(clip["source_id"])
+        in_t, out_t = fields.get("in_t", clip["in_t"]), fields.get("out_t", clip["out_t"])
+        _validate_range(src, in_t, out_t)
+        db.update_clip(clip_id, **fields)
+        db.update_clip(clip_id, thumb_path=media.write_clip_thumb(db.get_clip(clip_id), src))
+        embed_job.start()
+    else:
+        db.update_clip(clip_id, **fields)
+    return _clip_out(db.get_clip(clip_id))
+
+
+@app.delete("/api/clips/{clip_id}")
+def delete_clip(clip_id: int):
+    clip = db.get_clip(clip_id) or _404("clip")
+    db.delete_clip(clip_id)
+    if clip["thumb_path"]:
+        media.abs_path(clip["thumb_path"]).unlink(missing_ok=True)
+    return {"ok": True}
+
+
+@app.get("/api/clips/{clip_id}/thumb.jpg")
+def clip_thumb(clip_id: int):
+    clip = db.get_clip(clip_id) or _404("clip")
+    if not clip["thumb_path"] or not media.abs_path(clip["thumb_path"]).is_file():
+        _404("thumbnail")
+    return FileResponse(media.abs_path(clip["thumb_path"]), media_type="image/jpeg")
+
+
+# ---------- embedding map ----------
+
+@app.post("/api/embed/prepare")
+def embed_prepare():
+    return embed_job.start()
+
+
+@app.get("/api/embed/status")
+def embed_status():
+    return embed_job.snapshot()
+
+
+@app.get("/api/clips/map")
+def clip_map(method: str = "tsne"):
+    """Every embedded clip as a point in 3D.
+
+    Clips still waiting for a vector are counted in `pending` rather than
+    embedded here: on a first run that would mean downloading the model inside
+    the request. The embed job is kicked instead, and the page polls it.
+    """
+    if method not in projection.METHODS:
+        raise HTTPException(400, f"unknown method {method!r}")
+    clips = db.list_clips()
+    vectors = db.get_clip_embeddings()
+    done = [c for c in clips if c["id"] in vectors]
+    pending = len(clips) - len(done)
+    if pending:
+        embed_job.start()
+    if not done:
+        return {"method": method, "points": [], "layout": None, "pending": pending}
+
+    stacked = np.vstack([np.frombuffer(vectors[c["id"]], dtype=np.float32) for c in done])
+    coords, layout = projection.projected(stacked, [c["id"] for c in done], method)
+    points = []
+    for c, (x, y, z) in zip(done, coords):
+        out = _clip_out(c)
+        out.update(x=float(x), y=float(y), z=float(z))
+        points.append(out)
+    return {"method": method, "points": points, "layout": layout, "pending": pending}
+
+
+# ---------- timelines ----------
+
+class TimelineIn(BaseModel):
+    name: str = "Untitled"
+    aspect_w: int = Field(16, gt=0)
+    aspect_h: int = Field(9, gt=0)
+    height: int = Field(1080, ge=16, le=4320)
+    fps: float = Field(30, gt=0, le=120)
+
+
+class TimelinePatch(BaseModel):
+    name: str | None = None
+    aspect_w: int | None = Field(None, gt=0)
+    aspect_h: int | None = Field(None, gt=0)
+    height: int | None = Field(None, ge=16, le=4320)
+    fps: float | None = Field(None, gt=0, le=120)
+
+
+class ItemIn(BaseModel):
+    id: int | None = None
+    clip_id: int
+    xfade_in: float = 0.0
+
+
+class ItemsIn(BaseModel):
+    items: list[ItemIn]
+
+
+class AppendIn(BaseModel):
+    clip_id: int
+
+
+class CropKey(BaseModel):
+    t: float = Field(ge=0)
+    cx: float
+    cy: float
+    h: float = Field(gt=0)
+
+
+class CropIn(BaseModel):
+    keys: list[CropKey]
+
+
+def _timeline_out(timeline_id: int) -> dict:
+    tl = db.get_timeline(timeline_id) or _404("timeline")
+    items = db.get_items(timeline_id)
+    for it, x in zip(items, timing.clamp_xfades(items, tl["fps"])):
+        it["xfade_in"] = x
+    item_starts, total = timing.starts(items)
+    for it, s in zip(items, item_starts):
+        it["start"] = s
+        it["duration"] = timing.item_duration(it)
+        it["thumb_url"] = f"/api/clips/{it['clip_id']}/thumb.jpg"
+        it["media_url"] = f"/api/sources/{it['source_id']}/media"
+        it.pop("thumb_path", None)
+    w, h = render.output_size(tl)
+    return {**tl, "width": w, "height_px": h, "items": items, "total": total}
+
+
+@app.get("/api/timelines")
+def list_timelines():
+    return db.list_timelines()
+
+
+@app.post("/api/timelines")
+def create_timeline(body: TimelineIn):
+    return _timeline_out(db.add_timeline(**body.model_dump()))
+
+
+@app.get("/api/timelines/{timeline_id}")
+def get_timeline(timeline_id: int):
+    return _timeline_out(timeline_id)
+
+
+@app.patch("/api/timelines/{timeline_id}")
+def patch_timeline(timeline_id: int, body: TimelinePatch):
+    db.get_timeline(timeline_id) or _404("timeline")
+    db.update_timeline(timeline_id, **body.model_dump(exclude_none=True))
+    return _timeline_out(timeline_id)
+
+
+@app.delete("/api/timelines/{timeline_id}")
+def delete_timeline(timeline_id: int):
+    db.get_timeline(timeline_id) or _404("timeline")
+    db.delete_timeline(timeline_id)
+    return {"ok": True}
+
+
+def _store_items(timeline_id: int, items: list[dict]) -> dict:
+    tl = db.get_timeline(timeline_id) or _404("timeline")
+    clips = {}
+    for it in items:
+        clips[it["clip_id"]] = db.get_clip(it["clip_id"]) or _404(f"clip {it['clip_id']}")
+    rows = [{**it, "in_t": clips[it["clip_id"]]["in_t"], "out_t": clips[it["clip_id"]]["out_t"]}
+            for it in items]
+    for it, x in zip(rows, timing.clamp_xfades(rows, tl["fps"])):
+        it["xfade_in"] = x
+    db.replace_items(timeline_id, rows)
+    return _timeline_out(timeline_id)
+
+
+@app.put("/api/timelines/{timeline_id}/items")
+def put_items(timeline_id: int, body: ItemsIn):
+    return _store_items(timeline_id, [it.model_dump() for it in body.items])
+
+
+@app.post("/api/timelines/{timeline_id}/items")
+def append_item(timeline_id: int, body: AppendIn):
+    existing = [{"id": it["id"], "clip_id": it["clip_id"], "xfade_in": it["xfade_in"]}
+                for it in db.get_items(timeline_id)]
+    return _store_items(timeline_id, existing + [{"clip_id": body.clip_id, "xfade_in": 0.0}])
+
+
+@app.put("/api/items/{item_id}/crop")
+def put_crop(item_id: int, body: CropIn):
+    item = db.get_item(item_id) or _404("item")
+    clip = db.get_clip(item["clip_id"])
+    dur = clip["out_t"] - clip["in_t"]
+    keys = []
+    for k in body.keys:
+        if k.t > dur + 1e-6:
+            raise HTTPException(400, f"key at {k.t:.3f}s is past the clip's {dur:.3f}s")
+        keys.append({"t": k.t, "cx": min(max(k.cx, 0.0), 1.0),
+                     "cy": min(max(k.cy, 0.0), 1.0), "h": max(k.h, crop.MIN_H)})
+    db.replace_crop_keys(item_id, keys)
+    db.update_timeline(item["timeline_id"])
+    return _timeline_out(item["timeline_id"])
+
+
+# ---------- export ----------
+
+def _export_out(e: dict) -> dict:
+    e = dict(e)
+    if e["state"] == "done":
+        e["download_url"] = f"/api/exports/{e['id']}/download"
+    e.pop("path", None)
+    return e
+
+
+@app.post("/api/timelines/{timeline_id}/export")
+def start_export(timeline_id: int):
+    try:
+        export_id = jobs.start_export(timeline_id)
+    except LookupError:
+        _404("timeline")
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    return _export_out(db.get_export(export_id))
+
+
+@app.get("/api/timelines/{timeline_id}/exports")
+def list_exports(timeline_id: int):
+    return [_export_out(e) for e in db.list_exports(timeline_id)]
+
+
+@app.get("/api/exports/{export_id}")
+def get_export(export_id: int):
+    return _export_out(db.get_export(export_id) or _404("export"))
+
+
+@app.get("/api/exports/{export_id}/download")
+def download_export(export_id: int):
+    e = db.get_export(export_id) or _404("export")
+    if e["state"] != "done" or not e["path"]:
+        raise HTTPException(409, f"export is {e['state']}")
+    path = media.abs_path(e["path"])
+    return FileResponse(path, media_type="video/mp4", filename=path.name)
+
+
+# Last, so every /api route above wins over a same-named static file.
+app.mount("/", StaticFiles(directory=WEB_DIR, html=True), name="web")
