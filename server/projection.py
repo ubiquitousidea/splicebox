@@ -27,9 +27,6 @@ def project(vectors: np.ndarray, method: str) -> np.ndarray:
     if n == 1:
         return np.zeros((1, 3), dtype=np.float32)
 
-    components = min(3, n, vectors.shape[1])
-    coords = PCA(n_components=components).fit_transform(vectors)
-
     if method == "tsne" and n >= 4:
         from sklearn.manifold import TSNE
 
@@ -42,6 +39,9 @@ def project(vectors: np.ndarray, method: str) -> np.ndarray:
             # sklearn needs 0 < perplexity < n; (n-1)/3 stays legal for every n.
             perplexity=min(30.0, max(1.0, (n - 1) / 3)),
         ).fit_transform(reduced)
+    else:
+        components = min(3, n, vectors.shape[1])
+        coords = PCA(n_components=components).fit_transform(vectors)
 
     if coords.shape[1] < 3:
         coords = np.pad(coords, ((0, 0), (0, 3 - coords.shape[1])))

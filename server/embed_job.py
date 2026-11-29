@@ -10,7 +10,7 @@ the one in flight.
 
 import threading
 
-from . import db, embed
+from . import db, embed, media
 
 _lock = threading.Lock()
 # state: idle | running | done | error ; phase: model | download | embed | None
@@ -55,15 +55,26 @@ def _run() -> None:
                 _again = False
             pending = _pending()
             _set(phase="embed", done=0, total=len(pending))
+            failed: list[str] = []
             for n, clip_id in enumerate(pending, 1):
                 try:
                     embed.embed_clip(clip_id)
                 except LookupError:
                     pass  # deleted mid-pass
+                except media.MediaError as exc:
+                    print(f"splicebox: failed to embed clip {clip_id}: {exc}")
+                    failed.append(f"clip {clip_id}: {exc}")
                 _set(done=n)
             with _lock:
                 if not _again:
-                    _job.update(state="done", phase=None)
+                    if failed:
+                        _job.update(
+                            state="error",
+                            phase=None,
+                            error=f"{len(failed)} clip(s) failed to embed ({failed[0]})",
+                        )
+                    else:
+                        _job.update(state="done", phase=None)
                     return
     except Exception as exc:
         _set(state="error", phase=None, error=f"{type(exc).__name__}: {exc}")

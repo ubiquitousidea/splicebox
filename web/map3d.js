@@ -16,6 +16,7 @@ let sprites = [];       // THREE.Sprite, each with .userData.point
 let hovered = null;
 let selected = null;
 let running = false;
+let raf = null;
 let statusTimer = null;
 const textures = new Map();
 const loader = new THREE.TextureLoader();
@@ -74,6 +75,7 @@ export function init() {
 }
 
 export function show() {
+  cancelAnimationFrame(raf);
   running = true;
   resize();
   load();
@@ -81,13 +83,14 @@ export function show() {
     if (!running) return;
     controls.update();
     renderer.render(scene, camera);
-    requestAnimationFrame(loop);
+    raf = requestAnimationFrame(loop);
   };
   loop();
 }
 
 export function hide() {
   running = false;
+  cancelAnimationFrame(raf);
   clearTimeout(statusTimer);
   const v = $("map-selected").querySelector("video");
   v?.pause();
@@ -110,6 +113,19 @@ async function load() {
   if (data.layout !== layout) {
     layout = data.layout;
     build(data.points);
+  } else {
+    const byId = new Map(data.points.map((p) => [p.id, p]));
+    for (const s of sprites) {
+      const p = byId.get(s.userData.point.id);
+      if (p) s.userData.point = p;
+    }
+    if (selected) {
+      const p = byId.get(selected.userData.point.id);
+      if (p) {
+        const nameEl = $("map-selected").querySelector(".name");
+        if (nameEl) nameEl.textContent = p.name;
+      }
+    }
   }
   const status = $("map-status");
   if (!data.points.length && !data.pending) {
@@ -179,7 +195,15 @@ function build(points) {
     const again = sprites.find((s) => s.userData.point.id === selected.userData.point.id);
     selected = null;
     if (again) select(again, false);
+    else clearSelected();
   }
+}
+
+function clearSelected() {
+  const panel = $("map-selected");
+  panel.querySelector("video")?.pause();
+  panel.classList.add("empty");
+  panel.textContent = "No clip selected.";
 }
 
 function pick(e) {
@@ -236,7 +260,7 @@ function showSelected(p) {
     media.addEventListener("timeupdate", () => {
       if (media.currentTime >= p.out_t - 0.03 || media.currentTime < p.in_t - 0.5) {
         media.currentTime = p.in_t;
-        media.play();
+        media.play().catch(() => {});
       }
     });
   }

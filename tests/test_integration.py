@@ -70,7 +70,7 @@ def test_clip_validation(client, library):
     assert bad.status_code == 400
 
 
-def test_export_end_to_end(client, library):
+def test_export_end_to_end(client, library, tmp_path):
     loud, quiet, still = library
     c1 = client.post("/api/clips", json={"source_id": loud["id"], "in_t": 0.5, "out_t": 3.5}).json()
     c2 = client.post("/api/clips", json={"source_id": quiet["id"], "in_t": 0, "out_t": 2.5}).json()
@@ -112,7 +112,7 @@ def test_export_end_to_end(client, library):
     assert r.status_code == 200
     out = r.headers.get("content-disposition", "")
     assert "test_cut" in out
-    path = __import__("pathlib").Path(__import__("tempfile").mkdtemp()) / "out.mp4"
+    path = tmp_path / "out.mp4"
     path.write_bytes(r.content)
 
     info = ffprobe(path)
@@ -142,3 +142,130 @@ def test_delete_source_cascades(client, fixtures_dir):
     client.post(f"/api/timelines/{tl['id']}/items", json={"clip_id": clip["id"]})
     assert client.delete(f"/api/sources/{src['id']}").json() == {"ok": True}
     assert client.get(f"/api/timelines/{tl['id']}").json()["items"] == []
+
+
+def test_corrupt_image_upload_400_and_no_orphan(client):
+    from server import db
+
+    before = set(db.ORIGINALS_DIR.iterdir())
+    r = client.post("/api/sources", files=[("files", ("bad.png", b"not a real png"))])
+    assert r.status_code == 400
+    assert set(db.ORIGINALS_DIR.iterdir()) == before
+
+
+def test_mov_and_odd_width_proxy(client, fixtures_dir):
+    mov = fixtures_dir / "odd.mov"
+    subprocess.run(
+        ["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=321x240:rate=24",
+         "-t", "1", "-c:v", "libx264", "-pix_fmt", "yuv444p", str(mov)],
+        check=True,
+    )
+    src = upload(client, mov)
+    assert not src["playable"]
+    assert src["proxy_state"] == "pending"
+
+    deadline = time.time() + 30
+    while src["proxy_state"] == "pending" and time.time() < deadline:
+        time.sleep(0.2)
+        src = client.get(f"/api/sources/{src['id']}").json()
+    assert src["proxy_state"] == "ready", src
+    assert src["playable"]
+    r = client.get(f"/api/sources/{src['id']}/media")
+    assert r.status_code == 200
+
+
+def test_tiff_upload_creates_png_proxy(client, fixtures_dir):
+    tif = fixtures_dir / "photo.tiff"
+    Image.new("RGB", (64, 48), (10, 120, 220)).save(tif, format="TIFF")
+    src = upload(client, tif)
+    assert src["kind"] == "image"
+    assert src["playable"]
+    assert src["proxy_state"] == "ready"
+    r = client.get(f"/api/sources/{src['id']}/media")
+    assert r.status_code == 200
+    assert r.content[:8] == b"\x89PNG\r\n\x1a\n"
+
+
+def test_delete_timeline_removes_export_files(client, library):
+    from server import db, media
+
+    _, _, still = library
+    (clip,) = client.get(f"/api/clips?source_id={still['id']}").json()
+    tl = client.post("/api/timelines", json={"name": "to-delete", "height": 120, "fps": 10}).json()
+    client.post(f"/api/timelines/{tl['id']}/items", json={"clip_id": clip["id"]})
+    job = client.post(f"/api/timelines/{tl['id']}/export").json()
+    deadline = time.time() + 60
+    while job["state"] == "running" and time.time() < deadline:
+        time.sleep(0.2)
+        job = client.get(f"/api/exports/{job['id']}").json()
+    assert job["state"] == "done", job
+
+    export_row = db.get_export(job["id"])
+    export_path = media.abs_path(export_row["path"])
+    assert export_path.is_file()
+    assert client.delete(f"/api/timelines/{tl['id']}").json() == {"ok": True}
+    assert not export_path.exists()
+
+
+def test_put_items_duplicate_id_and_clip_change(client, library):
+    loud, quiet, _ = library
+    c1 = client.post("/api/clips", json={"source_id": loud["id"], "in_t": 0, "out_t": 2}).json()
+    c2 = client.post("/api/clips", json={"source_id": quiet["id"], "in_t": 0, "out_t": 2}).json()
+    tl = client.post("/api/timelines", json={"name": "items-edge"}).json()
+    tl = client.put(f"/api/timelines/{tl['id']}/items", json={"items": [{"clip_id": c1["id"]}]}).json()
+    item_id = tl["items"][0]["id"]
+    client.put(f"/api/items/{item_id}/crop", json={"keys": [{"t": 0, "cx": 0.2, "cy": 0.2, "h": 0.5}]})
+
+    dup = client.put(f"/api/timelines/{tl['id']}/items", json={"items": [
+        {"id": item_id, "clip_id": c1["id"]}, {"id": item_id, "clip_id": c1["id"]}
+    ]})
+    assert dup.status_code == 400
+
+    # Changing clip_id on an existing item id replaces the item and drops incompatible crop keys.
+    swapped = client.put(f"/api/timelines/{tl['id']}/items", json={"items": [
+        {"id": item_id, "clip_id": c2["id"]}
+    ]}).json()
+    assert swapped["items"][0]["clip_id"] == c2["id"]
+    assert swapped["items"][0]["crop_keys"] == []
+
+
+def test_concurrent_append_items(client, library):
+    from concurrent.futures import ThreadPoolExecutor
+
+    _, _, still = library
+    (clip,) = client.get(f"/api/clips?source_id={still['id']}").json()
+    tl = client.post("/api/timelines", json={"name": "concurrent"}).json()
+
+    def add_one(_):
+        r = client.post(f"/api/timelines/{tl['id']}/items", json={"clip_id": clip["id"]})
+        assert r.status_code == 200
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(add_one, range(8)))
+
+    after = client.get(f"/api/timelines/{tl['id']}").json()
+    assert len(after["items"]) == 8
+
+
+def test_patch_clip_invalidates_embedding(client, library, monkeypatch):
+    from server import db, embed_job
+
+    monkeypatch.setattr(embed_job, "start", lambda: embed_job.snapshot())
+    loud, _, _ = library
+    clip = client.post("/api/clips", json={"source_id": loud["id"], "in_t": 0, "out_t": 2}).json()
+    db.set_clip_embedding(clip["id"], np.ones(4, dtype=np.float32).tobytes())
+    assert db.get_clip(clip["id"])["embedded"] == 1
+
+    patched = client.patch(f"/api/clips/{clip['id']}", json={"out_t": 3}).json()
+    assert not patched["embedded"]
+    assert patched["out_t"] == pytest.approx(3.0)
+
+
+def test_non_finite_floats_rejected(client, library):
+    _, _, still = library
+    r = client.post(
+        "/api/clips",
+        content=f'{{"source_id": {still["id"]}, "in_t": 0, "out_t": Infinity}}',
+        headers={"Content-Type": "application/json"},
+    )
+    assert r.status_code == 422

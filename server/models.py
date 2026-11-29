@@ -12,7 +12,7 @@ import urllib.request
 from pathlib import Path
 
 
-def download_model(url: str, dest: Path, on_progress=None) -> None:
+def download_model(url: str, dest: Path, on_progress=None, expected_sha256: str | None = None) -> None:
     """Fetch `url` to `dest` atomically.
 
     `on_progress(bytes_done, bytes_total)` is called once per chunk, only while
@@ -32,9 +32,14 @@ def download_model(url: str, dest: Path, on_progress=None) -> None:
                 done += len(chunk)
                 if on_progress:
                     on_progress(done, total)
+        got = digest.hexdigest()
+        if expected_sha256 and got.lower() != expected_sha256.lower():
+            raise RuntimeError(
+                f"checksum mismatch for {dest.name}: expected {expected_sha256}, got {got}"
+            )
         os.replace(tmp, dest)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise
     print(f"splicebox: downloaded {dest.name} ({dest.stat().st_size} bytes, "
-          f"sha256 {digest.hexdigest()})")
+          f"sha256 {got})")

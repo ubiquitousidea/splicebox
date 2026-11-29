@@ -18,6 +18,7 @@ let pps = 60;           // track pixels per second
 let selectedId = null;
 let exportTimer = null;
 let stale = true;
+let draggingXfade = false;
 let lastClick = { id: null, at: 0 };
 const DEFAULT_XFADE = 0.5;
 
@@ -29,14 +30,20 @@ export function init() {
   $("tl-export").onclick = startExport;
 
   let armed = false;
+  let armTimer = null;
   $("tl-delete").onclick = async () => {
     if (!tl) return;
     if (!armed) {
       armed = true;
       $("tl-delete").textContent = "Really delete?";
-      setTimeout(() => { armed = false; $("tl-delete").textContent = "Delete"; }, 2500);
+      clearTimeout(armTimer);
+      armTimer = setTimeout(() => { armed = false; $("tl-delete").textContent = "Delete"; }, 2500);
       return;
     }
+    armed = false;
+    clearTimeout(armTimer);
+    $("tl-delete").textContent = "Delete";
+    cropper.close();
     await api.del(`/api/timelines/${tl.id}`);
     state.timelineId = null;
     await loadTimelines();
@@ -52,8 +59,14 @@ export function init() {
     ruler.setPointerCapture(e.pointerId);
     scrub(e);
     const move = (ev) => scrub(ev);
+    const done = () => {
+      ruler.removeEventListener("pointermove", move);
+      ruler.removeEventListener("pointerup", done);
+      ruler.removeEventListener("pointercancel", done);
+    };
     ruler.addEventListener("pointermove", move);
-    ruler.addEventListener("pointerup", () => ruler.removeEventListener("pointermove", move), { once: true });
+    ruler.addEventListener("pointerup", done);
+    ruler.addEventListener("pointercancel", done);
   });
   $("track").addEventListener("pointerdown", (e) => {
     if (e.target === $("track")) { selectedId = null; render(); }
@@ -61,9 +74,17 @@ export function init() {
 
   new ResizeObserver(() => state.view === "timeline" && render()).observe($("track-wrap"));
 
-  cropper.init({ onChange: (next) => apply(next) });
+  cropper.init({
+    onChange: (next) => {
+      if (next && next.id === state.timelineId) apply(next);
+    },
+  });
 
-  on("timelines", () => { stale = true; if (state.view === "timeline") load(); });
+  on("timelines", () => {
+    if (cropper.isOpen() && tl && tl.id !== state.timelineId) cropper.close();
+    stale = true;
+    if (state.view === "timeline") load();
+  });
   on("timeline", (next) => {
     if (next && next.id === state.timelineId) {
       if (state.view === "timeline") apply(next); else { tl = next; stale = true; }
@@ -79,6 +100,7 @@ export function show() {
 }
 
 export function hide() {
+  cropper.close();
   preview.stop();
   clearTimeout(exportTimer);
 }
@@ -93,9 +115,11 @@ export async function createTimeline() {
 
 async function load() {
   stale = false;
+  if (cropper.isOpen() && (!tl || tl.id !== state.timelineId)) cropper.close();
   if (state.timelineId == null) {
     tl = null;
     preview.setTimeline(null);
+    loadExports();
     render();
     return;
   }
@@ -179,7 +203,7 @@ function render() {
     ruler.replaceChildren();
     return;
   }
-  fitScale();
+  if (!draggingXfade) fitScale();
   const width = Math.max(tl.total * pps + 200, $("track-wrap").clientWidth);
   track.style.width = ruler.style.width = `${width}px`;
 
@@ -256,24 +280,41 @@ function transition(it, i) {
     // Listeners live on window: render() replaces this pill mid-drag.
     const x0 = e.clientX;
     const start = it.xfade_in;
+    const dragPps = pps;
     let moved = false;
     const move = (ev) => {
       const dx = ev.clientX - x0;
       if (Math.abs(dx) > 3) moved = true;
       if (!moved) return;
+      draggingXfade = true;
       // The pill sits at the middle of the overlap, which moves left by half
       // the change in length; dragging left by d lengthens the fade by 2d.
-      tl.items[i].xfade_in = Math.max(0, start - (2 * dx) / pps);
+      tl.items[i].xfade_in = Math.max(0, start - (2 * dx) / dragPps);
       tl.total = relayout(tl.items, tl.fps);
       render();
     };
-    const up = () => {
+    const cleanup = () => {
+      draggingXfade = false;
       window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+      window.removeEventListener("pointercancel", cancel);
+    };
+    const up = () => {
+      cleanup();
       if (moved) saveItems(tl.items);
       else if (start === 0) setXfade(i, DEFAULT_XFADE);
     };
+    const cancel = () => {
+      cleanup();
+      if (moved) {
+        tl.items[i].xfade_in = start;
+        tl.total = relayout(tl.items, tl.fps);
+        render();
+      }
+    };
     window.addEventListener("pointermove", move);
-    window.addEventListener("pointerup", up, { once: true });
+    window.addEventListener("pointerup", up);
+    window.addEventListener("pointercancel", cancel);
   });
   out.push(pill);
   return out;
@@ -303,9 +344,20 @@ function dragNode(e, n, index) {
     if (!marker) { marker = el("div", { class: "drop-marker" }); $("track").append(marker); }
     marker.style.left = `${boundary * pps - 1}px`;
   };
-  const up = () => {
+  const cleanup = () => {
     n.removeEventListener("pointermove", move);
+    n.removeEventListener("pointerup", up);
+    n.removeEventListener("pointercancel", cancel);
     marker?.remove();
+    n.classList.remove("dragging");
+    n.style.transform = "";
+  };
+  const cancel = () => {
+    cleanup();
+    if (dragging) render();
+  };
+  const up = () => {
+    cleanup();
     const it = tl.items[index];
     if (!dragging) {
       // A click re-renders the track, which would swallow a native dblclick.
@@ -322,8 +374,6 @@ function dragNode(e, n, index) {
       render();
       return;
     }
-    n.classList.remove("dragging");
-    n.style.transform = "";
     const items = [...tl.items];
     const [moved] = items.splice(index, 1);
     items.splice(dropAt > index ? dropAt - 1 : dropAt, 0, moved);
@@ -331,7 +381,8 @@ function dragNode(e, n, index) {
     saveItems(items);
   };
   n.addEventListener("pointermove", move);
-  n.addEventListener("pointerup", up, { once: true });
+  n.addEventListener("pointerup", up);
+  n.addEventListener("pointercancel", cancel);
 }
 
 async function saveItems(items) {
@@ -348,6 +399,7 @@ function setXfade(i, x) {
 }
 
 function removeItem(id) {
+  if (cropper.editingId?.() === id) cropper.close();
   if (selectedId === id) selectedId = null;
   saveItems(tl.items.filter((it) => it.id !== id));
 }
