@@ -3,16 +3,18 @@
 Run with:  .venv/bin/uvicorn server.main:app --reload
 """
 
+import math
 import shutil
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 import numpy as np
-from fastapi import FastAPI, HTTPException, UploadFile
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, HTTPException, Request, UploadFile
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, FiniteFloat
 
 from . import crop, db, embed_job, jobs, media, projection, render, timing
 
@@ -34,6 +36,21 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="splicebox", lifespan=lifespan)
 
 
+def _json_safe(obj):
+    if isinstance(obj, float) and not math.isfinite(obj):
+        return str(obj)
+    if isinstance(obj, dict):
+        return {k: _json_safe(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_json_safe(v) for v in obj]
+    return obj
+
+
+@app.exception_handler(RequestValidationError)
+async def _validation_error(_request: Request, exc: RequestValidationError):
+    return JSONResponse(status_code=422, content={"detail": _json_safe(exc.errors())})
+
+
 def _404(what: str):
     raise HTTPException(404, f"{what} not found")
 
@@ -44,7 +61,7 @@ def _source_out(s: dict) -> dict:
     s = dict(s)
     s.pop("path", None)
     s.pop("proxy_path", None)
-    s["playable"] = s["kind"] == "image" or s["proxy_state"] in ("none", "ready")
+    s["playable"] = s["proxy_state"] in ("none", "ready")
     return s
 
 
@@ -67,17 +84,23 @@ def upload_sources(files: list[UploadFile]):
     for f in files:
         name = Path(f.filename or "upload").name
         dest = db.ORIGINALS_DIR / f"{uuid.uuid4().hex}{Path(name).suffix.lower()}"
-        with dest.open("wb") as out:
-            shutil.copyfileobj(f.file, out)
         try:
+            with dest.open("wb") as out:
+                shutil.copyfileobj(f.file, out)
             info = media.probe(dest)
         except media.MediaError as exc:
             dest.unlink(missing_ok=True)
             raise HTTPException(400, f"{name}: {exc}")
+        except BaseException:
+            dest.unlink(missing_ok=True)
+            raise
         safe = info.pop("browser_safe")
         source_id = db.add_source(name=name, path=media.rel_path(dest), **info)
         if not safe:
-            media.queue_proxy(source_id)
+            if info["kind"] == "image":
+                media.make_image_proxy(source_id)
+            else:
+                media.queue_proxy(source_id)
         if info["kind"] == "image":
             # A still has no in/out to mark, so it becomes a clip straight away.
             _create_clip(source_id, Path(name).stem, 0.0, IMAGE_CLIP_SECONDS)
@@ -93,6 +116,8 @@ def delete_source(source_id: int):
     for rel in [s["path"], s["proxy_path"], *[c["thumb_path"] for c in clips]]:
         if rel:
             media.abs_path(rel).unlink(missing_ok=True)
+    for ext in (".mp4", ".png"):
+        (db.PROXIES_DIR / f"{source_id}{ext}").unlink(missing_ok=True)
     for strip in (db.CACHE_DIR / "filmstrips").glob(f"{source_id}_*.jpg"):
         strip.unlink(missing_ok=True)
     return {"ok": True}
@@ -104,6 +129,8 @@ def source_media(source_id: int):
     path = media.playable_path(s)
     if path is None:
         raise HTTPException(409, f"proxy is {s['proxy_state']}")
+    if not path.is_file():
+        _404("media file")
     return FileResponse(path)
 
 
@@ -121,7 +148,10 @@ def filmstrip_meta(source_id: int, n: int = 40):
 @app.get("/api/sources/{source_id}/filmstrip.jpg")
 def filmstrip_image(source_id: int, n: int = 40):
     s = db.get_source(source_id) or _404("source")
-    path, _ = media.filmstrip(s, n)
+    try:
+        path, _ = media.filmstrip(s, n)
+    except media.MediaError as exc:
+        raise HTTPException(500, str(exc))
     return FileResponse(path, media_type="image/jpeg")
 
 
@@ -129,15 +159,15 @@ def filmstrip_image(source_id: int, n: int = 40):
 
 class ClipIn(BaseModel):
     source_id: int
-    in_t: float
-    out_t: float
+    in_t: FiniteFloat
+    out_t: FiniteFloat
     name: str | None = None
 
 
 class ClipPatch(BaseModel):
     name: str | None = None
-    in_t: float | None = None
-    out_t: float | None = None
+    in_t: FiniteFloat | None = None
+    out_t: FiniteFloat | None = None
 
 
 def _clip_out(c: dict) -> dict:
@@ -192,7 +222,10 @@ def patch_clip(clip_id: int, body: ClipPatch):
         in_t, out_t = fields.get("in_t", clip["in_t"]), fields.get("out_t", clip["out_t"])
         _validate_range(src, in_t, out_t)
         db.update_clip(clip_id, **fields)
-        db.update_clip(clip_id, thumb_path=media.write_clip_thumb(db.get_clip(clip_id), src))
+        try:
+            db.update_clip(clip_id, thumb_path=media.write_clip_thumb(db.get_clip(clip_id), src))
+        except media.MediaError as exc:
+            print(f"splicebox: no thumbnail for clip {clip_id}: {exc}")
         embed_job.start()
     else:
         db.update_clip(clip_id, **fields)
@@ -264,7 +297,7 @@ class TimelineIn(BaseModel):
     aspect_w: int = Field(16, gt=0)
     aspect_h: int = Field(9, gt=0)
     height: int = Field(1080, ge=16, le=4320)
-    fps: float = Field(30, gt=0, le=120)
+    fps: FiniteFloat = Field(30, gt=0, le=120)
 
 
 class TimelinePatch(BaseModel):
@@ -272,13 +305,13 @@ class TimelinePatch(BaseModel):
     aspect_w: int | None = Field(None, gt=0)
     aspect_h: int | None = Field(None, gt=0)
     height: int | None = Field(None, ge=16, le=4320)
-    fps: float | None = Field(None, gt=0, le=120)
+    fps: FiniteFloat | None = Field(None, gt=0, le=120)
 
 
 class ItemIn(BaseModel):
     id: int | None = None
     clip_id: int
-    xfade_in: float = 0.0
+    xfade_in: FiniteFloat = 0.0
 
 
 class ItemsIn(BaseModel):
@@ -290,10 +323,10 @@ class AppendIn(BaseModel):
 
 
 class CropKey(BaseModel):
-    t: float = Field(ge=0)
-    cx: float
-    cy: float
-    h: float = Field(gt=0)
+    t: FiniteFloat = Field(ge=0)
+    cx: FiniteFloat
+    cy: FiniteFloat
+    h: FiniteFloat = Field(gt=0)
 
 
 class CropIn(BaseModel):
@@ -341,14 +374,24 @@ def patch_timeline(timeline_id: int, body: TimelinePatch):
 @app.delete("/api/timelines/{timeline_id}")
 def delete_timeline(timeline_id: int):
     db.get_timeline(timeline_id) or _404("timeline")
+    exports = db.list_exports(timeline_id)
     db.delete_timeline(timeline_id)
+    for e in exports:
+        if e["path"]:
+            media.abs_path(e["path"]).unlink(missing_ok=True)
     return {"ok": True}
 
 
 def _store_items(timeline_id: int, items: list[dict]) -> dict:
     tl = db.get_timeline(timeline_id) or _404("timeline")
+    seen_ids: set[int] = set()
     clips = {}
     for it in items:
+        item_id = it.get("id")
+        if item_id is not None:
+            if item_id in seen_ids:
+                raise HTTPException(400, f"duplicate item id {item_id}")
+            seen_ids.add(item_id)
         clips[it["clip_id"]] = db.get_clip(it["clip_id"]) or _404(f"clip {it['clip_id']}")
     rows = [{**it, "in_t": clips[it["clip_id"]]["in_t"], "out_t": clips[it["clip_id"]]["out_t"]}
             for it in items]
@@ -365,9 +408,10 @@ def put_items(timeline_id: int, body: ItemsIn):
 
 @app.post("/api/timelines/{timeline_id}/items")
 def append_item(timeline_id: int, body: AppendIn):
-    existing = [{"id": it["id"], "clip_id": it["clip_id"], "xfade_in": it["xfade_in"]}
-                for it in db.get_items(timeline_id)]
-    return _store_items(timeline_id, existing + [{"clip_id": body.clip_id, "xfade_in": 0.0}])
+    db.get_timeline(timeline_id) or _404("timeline")
+    db.get_clip(body.clip_id) or _404(f"clip {body.clip_id}")
+    db.append_item(timeline_id, body.clip_id)
+    return _timeline_out(timeline_id)
 
 
 @app.put("/api/items/{item_id}/crop")
@@ -423,6 +467,8 @@ def download_export(export_id: int):
     if e["state"] != "done" or not e["path"]:
         raise HTTPException(409, f"export is {e['state']}")
     path = media.abs_path(e["path"])
+    if not path.is_file():
+        _404("export file")
     return FileResponse(path, media_type="video/mp4", filename=path.name)
 
 

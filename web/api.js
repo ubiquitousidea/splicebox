@@ -41,7 +41,12 @@ export function upload(files, onProgress) {
       let body;
       try { body = JSON.parse(xhr.responseText); } catch { body = {}; }
       if (xhr.status >= 200 && xhr.status < 300) resolve(body);
-      else reject(new Error(body.detail || xhr.statusText));
+      else {
+        const detail = body.detail === undefined
+          ? xhr.statusText
+          : (typeof body.detail === "string" ? body.detail : JSON.stringify(body.detail));
+        reject(new Error(detail));
+      }
     };
     xhr.onerror = () => reject(new Error("network error"));
     xhr.send(form);

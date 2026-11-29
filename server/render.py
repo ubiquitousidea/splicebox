@@ -98,53 +98,55 @@ def render(timeline_id: int, dest: Path, on_progress=None) -> Path:
         audio = work / "audio.wav"
         build_audio(items, sources, audio)
 
-        log = open(work / "encoder.log", "wb")
         tmp_out = work / "out.mp4"
-        enc = subprocess.Popen(
-            ["ffmpeg", "-y", "-v", "error",
-             "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}", "-r", f"{fps}", "-i", "-",
-             "-i", str(audio), "-map", "0:v", "-map", "1:a",
-             "-c:v", "libx264", "-preset", "medium", "-crf", "18", "-pix_fmt", "yuv420p",
-             "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(tmp_out)],
-            stdin=subprocess.PIPE, stderr=log,
-        )
-        readers: dict[int, media.FrameReader] = {}
-        try:
-            for f in range(n_frames):
-                t = f / fps
-                layers = timing.active(items, item_starts, t)
-                if not layers:  # float slop at the very end
-                    layers = [timing.Layer(len(items) - 1,
-                                           timing.item_duration(items[-1]) - 1 / fps, 1.0)]
-                # Close decoders whose items have finished.
-                live = {l.index for l in layers}
-                for idx in [k for k in readers if k not in live and k < min(live)]:
-                    readers.pop(idx).close()
-                frames, rects = [], []
-                for layer in layers:
-                    it = items[layer.index]
-                    src = sources[it["source_id"]]
-                    if layer.index not in readers:
-                        # Start the decoder at this item's local time so its
-                        # frame grid lines up with the output's.
-                        readers[layer.index] = media.FrameReader(
-                            src, it["in_t"] + layer.local_t,
-                            timing.item_duration(it) - layer.local_t, fps)
-                    rd = readers[layer.index]
-                    frames.append(rd.read())
-                    rects.append(crop.crop_at(it["crop_keys"], layer.local_t, rd.w, rd.h, aspect))
-                enc.stdin.write(_composite(layers, frames, rects, (W, H)).tobytes())
-                if on_progress and (f % 10 == 0 or f == n_frames - 1):
-                    on_progress(f + 1, n_frames)
-        finally:
-            for rd in readers.values():
-                rd.close()
+        with open(work / "encoder.log", "wb") as log:
+            enc = subprocess.Popen(
+                ["ffmpeg", "-y", "-v", "error",
+                 "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}", "-r", f"{fps}", "-i", "-",
+                 "-i", str(audio), "-map", "0:v", "-map", "1:a",
+                 "-c:v", "libx264", "-preset", "medium", "-crf", "18", "-pix_fmt", "yuv420p",
+                 "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(tmp_out)],
+                stdin=subprocess.PIPE, stderr=log,
+            )
+            readers: dict[int, media.FrameReader] = {}
             try:
-                enc.stdin.close()
-            except BrokenPipeError:
-                pass
-            code = enc.wait()
-            log.close()
+                for f in range(n_frames):
+                    t = f / fps
+                    layers = timing.active(items, item_starts, t)
+                    if not layers:  # float slop at the very end
+                        layers = [timing.Layer(len(items) - 1,
+                                               timing.item_duration(items[-1]) - 1 / fps, 1.0)]
+                    # Close decoders whose items have finished.
+                    live = {l.index for l in layers}
+                    for idx in [k for k in readers if k not in live and k < min(live)]:
+                        readers.pop(idx).close()
+                    frames, rects = [], []
+                    for layer in layers:
+                        it = items[layer.index]
+                        src = sources[it["source_id"]]
+                        if layer.index not in readers:
+                            # Start the decoder at this item's local time so its
+                            # frame grid lines up with the output's.
+                            readers[layer.index] = media.FrameReader(
+                                src, it["in_t"] + layer.local_t,
+                                timing.item_duration(it) - layer.local_t, fps)
+                        rd = readers[layer.index]
+                        frames.append(rd.read())
+                        rects.append(crop.crop_at(it["crop_keys"], layer.local_t, rd.w, rd.h, aspect))
+                    try:
+                        enc.stdin.write(_composite(layers, frames, rects, (W, H)).tobytes())
+                    except BrokenPipeError:
+                        break
+                    if on_progress and (f % 10 == 0 or f == n_frames - 1):
+                        on_progress(f + 1, n_frames)
+            finally:
+                for rd in readers.values():
+                    rd.close()
+                try:
+                    enc.stdin.close()
+                except BrokenPipeError:
+                    pass
+                code = enc.wait()
         if code != 0:
             tail = (work / "encoder.log").read_text(errors="replace").strip().splitlines()[-3:]
             raise media.MediaError(f"encoder failed: {' | '.join(tail)}")

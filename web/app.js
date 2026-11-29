@@ -2,10 +2,27 @@ import { $, el, toast } from "./api.js";
 import { state, on, emit, loadTimelines, setTimeline, isTyping } from "./state.js";
 import * as library from "./library.js";
 import * as clipper from "./clipper.js";
-import * as map3d from "./map3d.js";
 import * as timeline from "./timeline.js";
 
-const views = { library, clipper, map: map3d, timeline };
+const views = { library, clipper, map: null, timeline };
+let mapLoad = null;
+
+function ensureMap() {
+  if (views.map) return Promise.resolve(views.map);
+  if (!mapLoad) {
+    mapLoad = import("./map3d.js").then((mod) => {
+      views.map = mod;
+      mod.init?.({ showView });
+      return mod;
+    }).catch((err) => {
+      mapLoad = null;
+      $("map-status").textContent = "Clip map unavailable (could not load Three.js).";
+      toast(`Clip map failed to load: ${err.message}`, true);
+      return null;
+    });
+  }
+  return mapLoad;
+}
 
 export function showView(name) {
   if (state.view === name) return;
@@ -17,28 +34,36 @@ export function showView(name) {
   for (const v of document.querySelectorAll(".view")) {
     v.classList.toggle("active", v.id === `view-${name}`);
   }
-  views[name].show?.();
+  if (name === "map" && !views.map) {
+    ensureMap().then((mod) => {
+      if (mod && state.view === "map") mod.show?.();
+    });
+  } else {
+    views[name]?.show?.();
+  }
   emit("view", name);
 }
 
 function renderTimelineSelect() {
   const sel = $("timeline-select");
-  sel.replaceChildren(
-    ...state.timelines.map((t) =>
-      el("option", { value: t.id, selected: t.id === state.timelineId }, t.name)),
-    el("option", { value: "new" }, "+ New timeline…"),
-  );
-  if (state.timelineId == null) sel.value = "new";
+  const opts = state.timelines.map((t) =>
+    el("option", { value: t.id, selected: t.id === state.timelineId }, t.name));
+  if (state.timelineId == null) {
+    opts.unshift(el("option", { value: "", selected: true, disabled: true }, "No timeline"));
+  }
+  opts.push(el("option", { value: "new" }, "+ New timeline…"));
+  sel.replaceChildren(...opts);
 }
 
 async function main() {
-  for (const v of Object.values(views)) v.init?.({ showView });
+  for (const v of Object.values(views)) v?.init?.({ showView });
 
   for (const b of document.querySelectorAll("#tabs button")) {
     b.onclick = () => showView(b.dataset.view);
   }
 
   $("timeline-select").onchange = async (e) => {
+    if (!e.target.value) return;
     if (e.target.value === "new") {
       await timeline.createTimeline();
       showView("timeline");

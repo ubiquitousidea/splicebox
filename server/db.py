@@ -6,6 +6,7 @@ startup, a short-lived connection per call, and rows handed out as dicts.
 run never touches the real library.
 """
 
+from contextlib import contextmanager
 import os
 import sqlite3
 from datetime import datetime, timezone
@@ -105,13 +106,19 @@ def init() -> None:
         d.mkdir(parents=True, exist_ok=True)
     with connect() as conn:
         conn.executescript(SCHEMA)
+        conn.execute("PRAGMA journal_mode = WAL")
 
 
-def connect() -> sqlite3.Connection:
+@contextmanager
+def connect():
     conn = sqlite3.connect(DB_PATH, timeout=30)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
-    return conn
+    try:
+        with conn:
+            yield conn
+    finally:
+        conn.close()
 
 
 def _one(sql: str, args=()) -> dict | None:
@@ -219,6 +226,17 @@ def set_clip_embedding(clip_id: int, blob: bytes | None) -> None:
     _exec("UPDATE clips SET embedding = ? WHERE id = ?", (blob, clip_id))
 
 
+def set_clip_embedding_if_range(
+    clip_id: int, in_t: float, out_t: float, blob: bytes | None
+) -> bool:
+    with connect() as conn:
+        cur = conn.execute(
+            "UPDATE clips SET embedding = ? WHERE id = ? AND in_t = ? AND out_t = ?",
+            (blob, clip_id, in_t, out_t),
+        )
+        return cur.rowcount > 0
+
+
 # ---------- timelines ----------
 
 def add_timeline(name: str, aspect_w: int, aspect_h: int, height: int, fps: float) -> int:
@@ -280,24 +298,38 @@ def replace_items(timeline_id: int, items: list[dict]) -> None:
     """Make the timeline's item list exactly `items`, in order.
 
     Each entry is `{clip_id, xfade_in, id?}`. An entry carrying the `id` of an
-    existing item keeps that row (and so its crop keys); everything else on the
-    timeline is deleted and new entries are inserted. One transaction, so a
-    reorder never shows a half-written list.
+    existing item with the same `clip_id` keeps that row (and so its crop keys);
+    everything else on the timeline is deleted and new entries are inserted.
+    One transaction, so a reorder never shows a half-written list.
     """
     with connect() as conn:
         existing = {
-            r["id"] for r in conn.execute(
-                "SELECT id FROM timeline_items WHERE timeline_id = ?", (timeline_id,)
+            r["id"]: r["clip_id"]
+            for r in conn.execute(
+                "SELECT id, clip_id FROM timeline_items WHERE timeline_id = ?",
+                (timeline_id,),
             )
         }
-        keep = {it["id"] for it in items if it.get("id") in existing}
-        for gone in existing - keep:
+        reused: set[int] = set()
+        plan: list[tuple[int | None, dict]] = []
+        for it in items:
+            item_id = it.get("id")
+            if (
+                item_id is not None
+                and item_id not in reused
+                and existing.get(item_id) == it["clip_id"]
+            ):
+                reused.add(item_id)
+                plan.append((item_id, it))
+            else:
+                plan.append((None, it))
+        for gone in set(existing) - reused:
             conn.execute("DELETE FROM timeline_items WHERE id = ?", (gone,))
-        for pos, it in enumerate(items):
-            if it.get("id") in keep:
+        for pos, (keep_id, it) in enumerate(plan):
+            if keep_id is not None:
                 conn.execute(
                     "UPDATE timeline_items SET position = ?, xfade_in = ? WHERE id = ?",
-                    (pos, it["xfade_in"], it["id"]),
+                    (pos, it["xfade_in"], keep_id),
                 )
             else:
                 conn.execute(
@@ -306,6 +338,19 @@ def replace_items(timeline_id: int, items: list[dict]) -> None:
                     (timeline_id, it["clip_id"], pos, it["xfade_in"]),
                 )
         conn.execute("UPDATE timelines SET updated_at = ? WHERE id = ?", (now(), timeline_id))
+
+
+def append_item(timeline_id: int, clip_id: int) -> int:
+    """Atomically append a clip to the end of a timeline."""
+    with connect() as conn:
+        item_id = conn.execute(
+            "INSERT INTO timeline_items (timeline_id, clip_id, position, xfade_in)"
+            " VALUES (?, ?, COALESCE((SELECT MAX(position) + 1 FROM timeline_items"
+            " WHERE timeline_id = ?), 0), 0.0)",
+            (timeline_id, clip_id, timeline_id),
+        ).lastrowid
+        conn.execute("UPDATE timelines SET updated_at = ? WHERE id = ?", (now(), timeline_id))
+        return item_id
 
 
 def get_item(item_id: int) -> dict | None:
@@ -347,6 +392,8 @@ def add_export(timeline_id: int) -> int:
 def update_export(export_id: int, **fields) -> None:
     allowed = {"state", "done", "total", "path", "error"}
     sets = {k: v for k, v in fields.items() if k in allowed}
+    if not sets:
+        return
     cols = ", ".join(f"{k} = ?" for k in sets)
     _exec(f"UPDATE exports SET {cols} WHERE id = ?", (*sets.values(), export_id))
 

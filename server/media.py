@@ -20,9 +20,12 @@ from PIL import Image, ImageOps
 from . import db
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff", ".gif"}
+_WEB_IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif"}
 # What Chrome/Safari/Firefox will play from a <video> without help.
-_SAFE_VIDEO = {"h264", "vp8", "vp9", "av1"}
-_SAFE_AUDIO = {"aac", "mp3", "opus", "vorbis"}
+_SAFE_MP4_VIDEO = {"h264", "av1"}
+_SAFE_MP4_AUDIO = {"aac", "mp3", "opus"}
+_SAFE_WEBM_VIDEO = {"vp8", "vp9", "av1"}
+_SAFE_WEBM_AUDIO = {"opus", "vorbis"}
 _SAFE_PIX = {"yuv420p", "yuvj420p"}
 
 FILMSTRIP_H = 90
@@ -61,15 +64,21 @@ def is_image(path: Path) -> bool:
 def probe(path: Path) -> dict:
     """Facts about a file, in the shape `db.add_source` takes (minus name/path)."""
     if is_image(path):
-        with Image.open(path) as im:
-            im = ImageOps.exif_transpose(im)
-            w, h = im.size
+        try:
+            with Image.open(path) as im:
+                im = ImageOps.exif_transpose(im)
+                w, h = im.size
+        except Exception as exc:
+            raise MediaError(f"invalid image: {exc}") from exc
         return dict(kind="image", width=w, height=h, duration=0.0, fps=0.0,
-                    has_audio=False, browser_safe=True)
+                    has_audio=False, browser_safe=path.suffix.lower() in _WEB_IMAGE_EXTS)
 
     out = _run(["ffprobe", "-v", "error", "-print_format", "json",
                 "-show_streams", "-show_format", str(path)]).stdout
-    info = json.loads(out)
+    try:
+        info = json.loads(out)
+    except ValueError as exc:
+        raise MediaError("could not parse ffprobe output") from exc
     streams = info.get("streams", [])
     video = next((s for s in streams if s.get("codec_type") == "video"
                   and not s.get("disposition", {}).get("attached_pic")), None)
@@ -77,7 +86,10 @@ def probe(path: Path) -> dict:
     if video is None:
         raise MediaError("no video stream found")
 
-    w, h = int(video["width"]), int(video["height"])
+    try:
+        w, h = int(video["width"]), int(video["height"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise MediaError("could not determine dimensions") from exc
     if abs(_rotation(video)) in (90, 270):
         w, h = h, w
 
@@ -87,15 +99,30 @@ def probe(path: Path) -> dict:
 
     fps = _parse_rate(video.get("avg_frame_rate")) or _parse_rate(video.get("r_frame_rate")) or 30.0
 
-    fmt = info.get("format", {}).get("format_name", "")
-    safe = (
-        ("mp4" in fmt or "webm" in fmt)
-        and video.get("codec_name") in _SAFE_VIDEO
-        and video.get("pix_fmt") in _SAFE_PIX
-        and (audio is None or audio.get("codec_name") in _SAFE_AUDIO)
+    fmt_info = info.get("format", {})
+    fmt = fmt_info.get("format_name", "")
+    brand = (fmt_info.get("tags") or {}).get("major_brand", "").strip().lower()
+    ext = path.suffix.lower()
+    vcodec = video.get("codec_name")
+    acodec = audio.get("codec_name") if audio is not None else None
+    pix = video.get("pix_fmt")
+    mp4_safe = (
+        ext in {".mp4", ".m4v"}
+        and "mp4" in fmt
+        and brand != "qt"
+        and vcodec in _SAFE_MP4_VIDEO
+        and pix in _SAFE_PIX
+        and (acodec is None or acodec in _SAFE_MP4_AUDIO)
+    )
+    webm_safe = (
+        ext == ".webm"
+        and "webm" in fmt
+        and vcodec in _SAFE_WEBM_VIDEO
+        and pix in _SAFE_PIX
+        and (acodec is None or acodec in _SAFE_WEBM_AUDIO)
     )
     return dict(kind="video", width=w, height=h, duration=duration, fps=fps,
-                has_audio=audio is not None, browser_safe=safe)
+                has_audio=audio is not None, browser_safe=mp4_safe or webm_safe)
 
 
 def _rotation(stream: dict) -> int:
@@ -128,6 +155,27 @@ def queue_proxy(source_id: int) -> None:
     _proxy_pool.submit(_make_proxy, source_id)
 
 
+def make_image_proxy(source_id: int) -> None:
+    """Write a lossless PNG proxy for images browsers can't display (e.g. TIFF)."""
+    src = db.get_source(source_id)
+    if not src:
+        return
+    dest = db.PROXIES_DIR / f"{source_id}.png"
+    tmp = dest.with_suffix(".tmp.png")
+    try:
+        im = load_image(abs_path(src["path"]))
+        im.save(tmp, format="PNG")
+        if db.get_source(source_id) is None:
+            tmp.unlink(missing_ok=True)
+            return
+        tmp.replace(dest)
+        db.set_proxy(source_id, "ready", rel_path(dest))
+    except Exception as exc:
+        tmp.unlink(missing_ok=True)
+        print(f"splicebox: image proxy for source {source_id} failed: {exc}")
+        db.set_proxy(source_id, "error")
+
+
 def _make_proxy(source_id: int) -> None:
     src = db.get_source(source_id)
     if not src:
@@ -137,9 +185,12 @@ def _make_proxy(source_id: int) -> None:
     try:
         _run(["ffmpeg", "-y", "-v", "error", "-i", str(abs_path(src["path"])),
               "-map", "0:v:0", "-map", "0:a:0?",
-              "-vf", "scale='min(1920,iw)':-2",
+              "-vf", "scale='trunc(min(1920,iw)/2)*2':-2",
               "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
               "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", str(tmp)])
+        if db.get_source(source_id) is None:
+            tmp.unlink(missing_ok=True)
+            return
         tmp.replace(dest)
         db.set_proxy(source_id, "ready", rel_path(dest))
     except Exception as exc:
@@ -176,7 +227,12 @@ def grab_frame(src: dict, t: float) -> Image.Image:
         # Seeking to the very tail can land past the last decodable frame.
         out = _run(["ffmpeg", "-v", "error", "-sseof", "-0.5", "-i", str(path),
                     "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"]).stdout
-    return Image.open(io.BytesIO(out)).convert("RGB")
+    if not out:
+        raise MediaError("could not decode frame")
+    try:
+        return Image.open(io.BytesIO(out)).convert("RGB")
+    except Exception as exc:
+        raise MediaError(f"could not decode frame: {exc}") from exc
 
 
 def clip_sample_times(in_t: float, out_t: float, k: int = 8) -> list[float]:
@@ -198,7 +254,17 @@ def write_clip_thumb(clip: dict, src: dict) -> str:
 
 # ---------- filmstrip ----------
 
-_strip_lock = threading.Lock()
+_strip_locks_guard = threading.Lock()
+_strip_locks: dict[Path, threading.Lock] = {}
+
+
+def _strip_lock_for(dest: Path) -> threading.Lock:
+    with _strip_locks_guard:
+        lock = _strip_locks.get(dest)
+        if lock is None:
+            lock = threading.Lock()
+            _strip_locks[dest] = lock
+        return lock
 
 
 def filmstrip(src: dict, n: int) -> tuple[Path, dict]:
@@ -213,7 +279,9 @@ def filmstrip(src: dict, n: int) -> tuple[Path, dict]:
     dest = db.CACHE_DIR / "filmstrips" / f"{src['id']}_{n}.jpg"
     meta = {"n": n, "tile_w": tile_w, "tile_h": tile_h,
             "times": [src["duration"] * (i + 0.5) / n for i in range(n)]}
-    with _strip_lock:
+    if dest.is_file():
+        return dest, meta
+    with _strip_lock_for(dest):
         if dest.is_file():
             return dest, meta
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -222,14 +290,24 @@ def filmstrip(src: dict, n: int) -> tuple[Path, dict]:
             sheet = Image.new("RGB", (tile_w * n, tile_h))
             for i in range(n):
                 sheet.paste(im, (i * tile_w, 0))
-            sheet.save(dest, quality=80)
+            tmp = dest.with_suffix(".tmp.jpg")
+            try:
+                sheet.save(tmp, quality=80)
+                tmp.replace(dest)
+            except BaseException:
+                tmp.unlink(missing_ok=True)
+                raise
             return dest, meta
         rate = n / src["duration"]
         tmp = dest.with_suffix(".tmp.jpg")
-        _run(["ffmpeg", "-y", "-v", "error", "-i", str(abs_path(src["path"])),
-              "-vf", f"fps={rate:.6f}:start_time=0,scale={tile_w}:{tile_h},tile={n}x1",
-              "-frames:v", "1", "-q:v", "4", str(tmp)])
-        tmp.replace(dest)
+        try:
+            _run(["ffmpeg", "-y", "-v", "error", "-i", str(abs_path(src["path"])),
+                  "-vf", f"fps={rate:.6f}:start_time=0,scale={tile_w}:{tile_h},tile={n}x1",
+                  "-frames:v", "1", "-q:v", "4", str(tmp)])
+            tmp.replace(dest)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
     return dest, meta
 
 

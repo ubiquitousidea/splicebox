@@ -36,12 +36,13 @@ export function init(ctx) {
   $("crop-close").onclick = close;
   $("crop-key").onclick = keyHere;
   $("crop-del").onclick = deleteSelected;
-  $("crop-reset").onclick = () => { keys = []; selKey = null; save(); draw(); };
+  $("crop-reset").onclick = () => { keys = []; selKey = null; save(); renderTrack(); draw(); };
 
   const c = canvas();
   c.addEventListener("pointerdown", onDown);
   c.addEventListener("pointermove", onMove);
   c.addEventListener("pointerup", onUp);
+  c.addEventListener("pointercancel", onUp);
   c.addEventListener("wheel", onWheel, { passive: false });
 
   const track = $("crop-track");
@@ -52,16 +53,24 @@ export function init(ctx) {
     track.setPointerCapture(e.pointerId);
     const scrub = (ev) => seek(trackTime(ev));
     scrub(e);
+    const done = () => {
+      track.removeEventListener("pointermove", scrub);
+      track.removeEventListener("pointerup", done);
+      track.removeEventListener("pointercancel", done);
+    };
     track.addEventListener("pointermove", scrub);
-    track.addEventListener("pointerup", () => track.removeEventListener("pointermove", scrub), { once: true });
+    track.addEventListener("pointerup", done);
+    track.addEventListener("pointercancel", done);
   });
 
   new ResizeObserver(() => item && layout()).observe($("crop-stage"));
 }
 
 export const isOpen = () => item != null;
+export const editingId = () => item?.id ?? null;
 
 export function open(it, timeline) {
+  if (item) close();
   item = it;
   tl = timeline;
   keys = it.crop_keys.map((k) => ({ ...k }));
@@ -114,7 +123,7 @@ function seek(local) {
   t = Math.min(Math.max(0, local), dur());
   if (media instanceof HTMLVideoElement) {
     // Stay a hair inside the clip so the last frame is still the clip's.
-    media.currentTime = item.in_t + Math.min(t, dur() - frame() / 2);
+    media.currentTime = item.in_t + Math.min(t, Math.max(0, dur() - frame() / 2));
   } else {
     draw();
   }
@@ -130,10 +139,10 @@ function play() {
   if (!(media instanceof HTMLVideoElement)) return;
   if (t >= dur() - frame()) seek(0);
   playing = true;
-  media.play();
+  media.play().catch(() => {});
   const step = () => {
     if (!playing) return;
-    t = media.currentTime - item.in_t;
+    t = Math.min(Math.max(0, media.currentTime - item.in_t), dur());
     if (t >= dur()) { t = dur(); stop(); }
     draw();
     renderTrackHead();
@@ -316,13 +325,14 @@ function renderTrack() {
       const move = (ev) => {
         moved = true;
         const nt = Math.min(Math.max(0, trackTime(ev)), dur());
-        keys[i].t = Math.round(nt / frame()) * frame();
+        keys[i].t = Math.min(dur(), Math.round(nt / frame()) * frame());
         dot.style.left = `${(keys[i].t / dur()) * 100}%`;
         seek(keys[i].t);
       };
-      dot.addEventListener("pointermove", move);
-      dot.addEventListener("pointerup", () => {
+      const done = () => {
         dot.removeEventListener("pointermove", move);
+        dot.removeEventListener("pointerup", done);
+        dot.removeEventListener("pointercancel", done);
         if (moved) {
           const k0 = keys[i];
           keys.sort((a, b) => a.t - b.t);
@@ -330,7 +340,10 @@ function renderTrack() {
           save();
           renderTrack();
         }
-      }, { once: true });
+      };
+      dot.addEventListener("pointermove", move);
+      dot.addEventListener("pointerup", done);
+      dot.addEventListener("pointercancel", done);
     });
     return d;
   }));

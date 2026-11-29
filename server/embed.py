@@ -30,6 +30,7 @@ _HF_URL = (
     "https://huggingface.co/Qdrant/clip-ViT-B-32-vision/resolve/"
     "e0c24ed0fa57fa3e4f97f30de74c51d944036ace/model.onnx"
 )
+_EXPECTED_SHA256 = "c68d3d9a200ddd2a8c8a5510b576d4c94d1ae383bf8b36dd8c084f94e1fb4d63"
 _ENV_VAR = "SPLICEBOX_CLIP_MODEL"
 _FILENAME = "clip_vit_b32_vision.onnx"
 
@@ -49,7 +50,7 @@ def ensure_model(on_progress=None) -> Path:
         return path
     if os.environ.get(_ENV_VAR):
         raise FileNotFoundError(f"{_ENV_VAR} points at missing file {path}")
-    download_model(_HF_URL, path, on_progress=on_progress)
+    download_model(_HF_URL, path, on_progress=on_progress, expected_sha256=_EXPECTED_SHA256)
     return path
 
 
@@ -64,6 +65,8 @@ def _session():
 
 def _preprocess(im: Image.Image) -> np.ndarray:
     """Shortest side to 224, centre crop, 0-1, CLIP-normalize, NCHW."""
+    if im.mode != "RGB":
+        im = im.convert("RGB")
     w, h = im.size
     scale = INPUT_SIZE / min(w, h)
     new_w, new_h = round(w * scale), round(h * scale)
@@ -103,8 +106,10 @@ def embed_clip(clip_id: int) -> np.ndarray:
     if clip is None:
         raise LookupError(f"clip {clip_id} is gone")
     src = db.get_source(clip["source_id"])
+    if src is None:
+        raise LookupError(f"source {clip['source_id']} is gone")
     times = [0.0] if src["kind"] == "image" else media.clip_sample_times(clip["in_t"], clip["out_t"])
     vecs = [compute_embedding(media.grab_frame(src, t)) for t in times]
     vec = _unit(np.mean(vecs, axis=0))
-    db.set_clip_embedding(clip_id, vec.tobytes())
+    db.set_clip_embedding_if_range(clip_id, clip["in_t"], clip["out_t"], vec.tobytes())
     return vec
