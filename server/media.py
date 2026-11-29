@@ -9,9 +9,12 @@ back — rather than the coded one.
 
 import io
 import json
+import os
+import re
 import subprocess
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 from pathlib import Path
 
 import numpy as np
@@ -66,12 +69,14 @@ def probe(path: Path) -> dict:
     if is_image(path):
         try:
             with Image.open(path) as im:
+                captured = _exif_time(im)
                 im = ImageOps.exif_transpose(im)
                 w, h = im.size
         except Exception as exc:
             raise MediaError(f"invalid image: {exc}") from exc
         return dict(kind="image", width=w, height=h, duration=0.0, fps=0.0,
-                    has_audio=False, browser_safe=path.suffix.lower() in _WEB_IMAGE_EXTS)
+                    has_audio=False, captured_at=captured,
+                    browser_safe=path.suffix.lower() in _WEB_IMAGE_EXTS)
 
     out = _run(["ffprobe", "-v", "error", "-print_format", "json",
                 "-show_streams", "-show_format", str(path)]).stdout
@@ -122,7 +127,77 @@ def probe(path: Path) -> dict:
         and (acodec is None or acodec in _SAFE_WEBM_AUDIO)
     )
     return dict(kind="video", width=w, height=h, duration=duration, fps=fps,
-                has_audio=audio is not None, browser_safe=mp4_safe or webm_safe)
+                has_audio=audio is not None, captured_at=_capture_time(info, video),
+                browser_safe=mp4_safe or webm_safe)
+
+
+# ---------- capture time ----------
+
+# Containers with an unset clock write the format's epoch (1904 for
+# QuickTime, 1970 for Unix); neither is a real capture date.
+_MIN_CAPTURE_YEAR = 1980
+
+
+def _iso_time(raw) -> str | None:
+    """A metadata timestamp as ISO 8601, or None if it isn't a plausible one."""
+    if not raw:
+        return None
+    text = str(raw).strip()
+    # EXIF writes "2021:06:01 12:00:00"; give the date part ISO dashes.
+    text = re.sub(r"^(\d{4}):(\d{2}):(\d{2})", r"\1-\2-\3", text)
+    text = text.replace(" ", "T", 1)
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    # QuickTime writes offsets as "-0700"; fromisoformat wants "-07:00" before 3.11.
+    text = re.sub(r"([+-]\d{2})(\d{2})$", r"\1:\2", text)
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.year < _MIN_CAPTURE_YEAR:
+        return None
+    return dt.isoformat(timespec="seconds")
+
+
+def _capture_time(info: dict, video: dict) -> str | None:
+    """When a video was shot, from ffprobe's tags.
+
+    Apple's `com.apple.quicktime.creationdate` carries the local offset, so it
+    wins; the generic `creation_time` is (nominally) UTC.
+    """
+    fmt_tags = (info.get("format") or {}).get("tags") or {}
+    stream_tags = video.get("tags") or {}
+    for raw in (fmt_tags.get("com.apple.quicktime.creationdate"),
+                fmt_tags.get("creation_time"), stream_tags.get("creation_time")):
+        iso = _iso_time(raw)
+        if iso:
+            return iso
+    return None
+
+
+_EXIF_IFD = 0x8769
+_DATETIME_ORIGINAL = 36867
+_DATETIME = 306
+
+
+def _exif_time(im: Image.Image) -> str | None:
+    try:
+        exif = im.getexif()
+        raw = exif.get_ifd(_EXIF_IFD).get(_DATETIME_ORIGINAL) or exif.get(_DATETIME)
+    except Exception:
+        return None
+    return _iso_time(raw)
+
+
+def backfill_capture_dates() -> None:
+    """Probe capture times for sources imported before they were recorded."""
+    for src in db.sources_missing_capture():
+        try:
+            captured = probe(abs_path(src["path"])).get("captured_at")
+        except Exception as exc:
+            print(f"splicebox: no capture date for source {src['id']}: {exc}")
+            captured = None
+        db.set_captured_at(src["id"], captured)
 
 
 def _rotation(stream: dict) -> int:
@@ -215,18 +290,32 @@ def load_image(path: Path) -> Image.Image:
         return ImageOps.exif_transpose(im).convert("RGB")
 
 
-def grab_frame(src: dict, t: float) -> Image.Image:
-    """One RGB frame of a source at time `t` (ignored for images)."""
+def grab_frame(src: dict, t: float, size: tuple[int, int] | None = None) -> Image.Image:
+    """One RGB frame of a source at time `t` (ignored for images).
+
+    `size=(w, h)` scales it on the way out; ffmpeg's `-2` keeps the aspect
+    (even width), and images take it as a bounding height. The frame comes
+    through the pipe as BMP: uncompressed, so a 4K frame costs a memcpy rather
+    than the ~1.4 s a PNG encode does, and lossless like PNG was, so CLIP sees
+    the same pixels.
+    """
     path = abs_path(src["path"])
     if src["kind"] == "image":
-        return load_image(path)
+        im = load_image(path)
+        if size:
+            w, h = size
+            if w > 0:
+                im = im.resize((w, h), Image.Resampling.BICUBIC)
+            else:
+                im.thumbnail((h * 8, h))
+        return im
     t = max(0.0, min(t, src["duration"] - 1.0 / max(src["fps"], 1)))
-    out = _run(["ffmpeg", "-v", "error", "-ss", f"{t:.4f}", "-i", str(path),
-                "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"]).stdout
+    vf = ["-vf", f"scale={size[0]}:{size[1]}"] if size else []
+    tail = ["-frames:v", "1", *vf, "-f", "image2pipe", "-vcodec", "bmp", "-"]
+    out = _run(["ffmpeg", "-v", "error", "-ss", f"{t:.4f}", "-i", str(path), *tail]).stdout
     if not out:
         # Seeking to the very tail can land past the last decodable frame.
-        out = _run(["ffmpeg", "-v", "error", "-sseof", "-0.5", "-i", str(path),
-                    "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"]).stdout
+        out = _run(["ffmpeg", "-v", "error", "-sseof", "-0.5", "-i", str(path), *tail]).stdout
     if not out:
         raise MediaError("could not decode frame")
     try:
@@ -244,7 +333,8 @@ def clip_sample_times(in_t: float, out_t: float, k: int = 8) -> list[float]:
 
 
 def write_clip_thumb(clip: dict, src: dict) -> str:
-    frame = grab_frame(src, (clip["in_t"] + clip["out_t"]) / 2)
+    frame = grab_frame(src, (clip["in_t"] + clip["out_t"]) / 2,
+                       (-2, min(THUMB_H, src["height"])))
     frame.thumbnail((THUMB_H * 4, THUMB_H))
     dest = db.CACHE_DIR / "thumbs" / f"clip_{clip['id']}.jpg"
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -253,6 +343,11 @@ def write_clip_thumb(clip: dict, src: dict) -> str:
 
 
 # ---------- filmstrip ----------
+
+# Shared by every filmstrip request, so a library page asking for two dozen
+# card thumbnails at once runs a bounded number of ffmpeg seeks, not 24 × n.
+_tile_pool = ThreadPoolExecutor(max_workers=max(2, (os.cpu_count() or 4) // 2),
+                                thread_name_prefix="splicebox-tile")
 
 _strip_locks_guard = threading.Lock()
 _strip_locks: dict[Path, threading.Lock] = {}
@@ -270,8 +365,10 @@ def _strip_lock_for(dest: Path) -> threading.Lock:
 def filmstrip(src: dict, n: int) -> tuple[Path, dict]:
     """A horizontal sprite of `n` evenly spaced frames, plus its geometry.
 
-    One ffmpeg pass (fps → scale → tile) rather than n seeks. Cached per
-    (source, n); the strip is a pure function of both.
+    One input seek per tile, in parallel. A single `fps → tile` pass looks
+    cheaper but decodes every frame of the file: 50 s for an 11-minute 4K
+    clip, against ~0.2 s per seek. Cached per (source, n); the strip is a pure
+    function of both.
     """
     n = max(1, min(int(n), 200))
     tile_h = FILMSTRIP_H
@@ -285,25 +382,20 @@ def filmstrip(src: dict, n: int) -> tuple[Path, dict]:
         if dest.is_file():
             return dest, meta
         dest.parent.mkdir(parents=True, exist_ok=True)
+        sheet = Image.new("RGB", (tile_w * n, tile_h))
         if src["kind"] == "image":
-            im = load_image(abs_path(src["path"])).resize((tile_w, tile_h))
-            sheet = Image.new("RGB", (tile_w * n, tile_h))
-            for i in range(n):
-                sheet.paste(im, (i * tile_w, 0))
-            tmp = dest.with_suffix(".tmp.jpg")
-            try:
-                sheet.save(tmp, quality=80)
-                tmp.replace(dest)
-            except BaseException:
-                tmp.unlink(missing_ok=True)
-                raise
-            return dest, meta
-        rate = n / src["duration"]
+            im = grab_frame(src, 0.0, (tile_w, tile_h))
+            tiles = [im] * n
+        else:
+            tiles = list(_tile_pool.map(
+                lambda t: grab_frame(src, t, (tile_w, tile_h)), meta["times"]))
+        for i, im in enumerate(tiles):
+            if im.size != (tile_w, tile_h):
+                im = im.resize((tile_w, tile_h))
+            sheet.paste(im, (i * tile_w, 0))
         tmp = dest.with_suffix(".tmp.jpg")
         try:
-            _run(["ffmpeg", "-y", "-v", "error", "-i", str(abs_path(src["path"])),
-                  "-vf", f"fps={rate:.6f}:start_time=0,scale={tile_w}:{tile_h},tile={n}x1",
-                  "-frames:v", "1", "-q:v", "4", str(tmp)])
+            sheet.save(tmp, quality=80)
             tmp.replace(dest)
         except BaseException:
             tmp.unlink(missing_ok=True)
@@ -320,24 +412,49 @@ class FrameReader:
     once and handed back for every frame. Frames past the end of the stream
     repeat the last one, so the renderer never has to special-case a source
     that is a frame short of what its probed duration promised.
+
+    `box=(x, y, w, h)` (source pixels) and `size=(w, h)` crop and scale every
+    frame before it reaches Python, so a 4K source cropped to a 1080p output
+    pipes 6 MB a frame instead of 25 MB and needs no resize here at all.
+    `map_rect` turns a source-pixel rect into this reader's pixels.
     """
 
-    def __init__(self, src: dict, in_t: float, dur: float, fps: float):
-        self.w, self.h = src["width"], src["height"]
+    def __init__(self, src: dict, in_t: float, dur: float, fps: float,
+                 box: tuple[int, int, int, int] | None = None,
+                 size: tuple[int, int] | None = None):
         self._last: np.ndarray | None = None
         self._proc = None
         if src["kind"] == "image":
-            self._last = np.asarray(load_image(abs_path(src["path"])))
-            self.h, self.w = self._last.shape[:2]
+            im = load_image(abs_path(src["path"]))
+            # The probed size is what crop rects are computed against.
+            sw, sh = src["width"], src["height"]
+            if im.size != (sw, sh):
+                im = im.resize((sw, sh), Image.Resampling.BICUBIC)
+        bx, by, bw, bh = box or (0, 0, src["width"], src["height"])
+        self.box = (bx, by, bw, bh)
+        self.w, self.h = size or (bw, bh)
+        if src["kind"] == "image":
+            # Once, here: resizing a 24 MP still every output frame is the slow part.
+            if (bx, by, bw, bh) != (0, 0, *im.size) or (self.w, self.h) != (bw, bh):
+                im = im.resize((self.w, self.h), Image.Resampling.BICUBIC,
+                               box=(bx, by, bx + bw, by + bh))
+            self._last = np.asarray(im)
             return
         self._proc = subprocess.Popen(
             ["ffmpeg", "-v", "error", "-ss", f"{in_t:.4f}", "-i", str(abs_path(src["path"])),
-             "-t", f"{dur:.4f}", "-an", "-vf", f"fps={fps},scale={self.w}:{self.h}",
+             "-t", f"{dur:.4f}", "-an", "-vf",
+             f"fps={fps},scale={src['width']}:{src['height']},"
+             f"crop={bw}:{bh}:{bx}:{by}:exact=1,scale={self.w}:{self.h}:flags=bicubic",
              "-f", "rawvideo",
              "-pix_fmt", "rgb24", "-"],
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         )
         self._size = self.w * self.h * 3
+
+    def map_rect(self, x: float, y: float, w: float, h: float) -> tuple[float, float, float, float]:
+        bx, by, bw, bh = self.box
+        sx, sy = self.w / bw, self.h / bh
+        return (x - bx) * sx, (y - by) * sy, w * sx, h * sy
 
     def read(self) -> np.ndarray:
         if self._proc is not None:

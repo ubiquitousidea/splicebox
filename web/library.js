@@ -1,10 +1,18 @@
-// Library: upload sources and pick one to cut clips from.
+// Library: upload sources and pick one to cut clips from. Sort by capture
+// date, file name or import time; tag sources; filter by tag.
 
 import { api, upload, $, el, fmtTime, toast } from "./api.js";
 import { state, emit } from "./state.js";
+import { tagEditor } from "./tags.js";
 
 let showView;
 let pollTimer = null;
+let sources = [];
+
+const SORT_KEY = "splicebox.librarySort";
+let sort = { by: "imported", desc: true, tag: "" };
+try { sort = { ...sort, ...JSON.parse(localStorage.getItem(SORT_KEY) || "{}") }; } catch {}
+const saveSort = () => { try { localStorage.setItem(SORT_KEY, JSON.stringify(sort)); } catch {} };
 
 export function init(ctx) {
   showView = ctx.showView;
@@ -28,6 +36,13 @@ export function init(ctx) {
     if (e.target.files.length) doUpload([...e.target.files]);
     e.target.value = "";
   };
+
+  $("lib-sort").value = sort.by;
+  $("lib-sort").onchange = (e) => { sort.by = e.target.value; saveSort(); render(); };
+  $("lib-dir").onclick = () => { sort.desc = !sort.desc; saveSort(); render(); };
+  $("lib-tag").onchange = (e) => { sort.tag = e.target.value; saveSort(); render(); };
+  // Tags edited in other views show up on the next show(); edits here update
+  // their card in place, so typing several tags never loses the input's focus.
 }
 
 export function show() {
@@ -60,17 +75,65 @@ async function doUpload(files) {
 }
 
 async function refresh() {
-  const sources = await api.get("/api/sources");
-  const grid = $("source-grid");
-  if (!sources.length) {
-    grid.replaceChildren(el("div", { class: "empty" }, "No media yet."));
-    return;
-  }
-  grid.replaceChildren(...sources.map(card));
+  sources = await api.get("/api/sources");
+  render();
   clearTimeout(pollTimer);
   if (sources.some((s) => s.proxy_state === "pending") && state.view === "library") {
     pollTimer = setTimeout(refresh, 2000);
   }
+}
+
+const effectiveTags = (s) => [...s.tags, ...s.clip_tags];
+const nameCmp = (a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" });
+
+function sorted(list) {
+  const dir = sort.desc ? -1 : 1;
+  const out = [...list];
+  if (sort.by === "name") {
+    out.sort((a, b) => dir * nameCmp(a, b) || a.id - b.id);
+  } else if (sort.by === "captured") {
+    const at = (s) => (s.captured_at ? Date.parse(s.captured_at) : NaN);
+    out.sort((a, b) => {
+      const x = at(a), y = at(b);
+      // Undated sources go last whichever way the list points.
+      if (Number.isNaN(x) || Number.isNaN(y)) return Number.isNaN(x) - Number.isNaN(y) || b.id - a.id;
+      return dir * (x - y) || nameCmp(a, b);
+    });
+  } else {
+    out.sort((a, b) => dir * (a.id - b.id));
+  }
+  return out;
+}
+
+function renderTagFilter() {
+  const sel = $("lib-tag");
+  const all = [...new Set(sources.flatMap(effectiveTags))].sort();
+  if (sort.tag && !all.includes(sort.tag)) sort.tag = "";
+  sel.replaceChildren(el("option", { value: "" }, "All"),
+    ...all.map((t) => el("option", { value: t }, t)));
+  sel.value = sort.tag;
+}
+
+function render() {
+  $("lib-sort").value = sort.by;
+  $("lib-dir").textContent = sort.desc ? "↓" : "↑";
+  $("lib-dir").title = sort.desc ? "Newest / Z–A first (click to reverse)" : "Oldest / A–Z first (click to reverse)";
+  renderTagFilter();
+  const grid = $("source-grid");
+  if (!sources.length) {
+    $("lib-count").textContent = "";
+    grid.replaceChildren(el("div", { class: "empty" }, "No media yet."));
+    return;
+  }
+  const shown = sorted(sort.tag ? sources.filter((s) => effectiveTags(s).includes(sort.tag)) : sources);
+  $("lib-count").textContent = sort.tag ? `${shown.length} of ${sources.length}` : `${sources.length} sources`;
+  grid.replaceChildren(...shown.map(card));
+}
+
+function fmtDate(iso) {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  return d.toLocaleString(undefined, { year: "numeric", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
 }
 
 function card(s) {
@@ -110,7 +173,18 @@ function card(s) {
     el("div", { class: "meta" },
       el("div", { class: "name", title: s.name }, s.name),
       el("div", { class: "sub" }, sub),
-      el("div", {}, badge)),
+      el("div", { class: "sub", title: s.captured_at ? "Capture date from the file's metadata" : "No capture date in the file's metadata" },
+        s.captured_at ? `captured ${fmtDate(s.captured_at)}` : `imported ${fmtDate(s.created_at)}`),
+      el("div", {}, badge),
+      tagEditor({
+        tags: s.tags, inherited: s.clip_tags,
+        onSave: async (tags) => {
+          const out = await api.put(`/api/sources/${s.id}/tags`, { tags });
+          Object.assign(s, { tags: out.tags, clip_tags: out.clip_tags });
+          renderTagFilter();
+          return out.tags;
+        },
+      })),
     del,
   );
 }

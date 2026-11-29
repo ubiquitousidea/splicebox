@@ -37,6 +37,20 @@
             accept="video/*,image/*" hidden></label></p>
         <div id="upload-progress" hidden><div></div></div>
       </div>
+      <div id="library-toolbar" class="row">
+        <label>Sort
+          <select id="lib-sort">
+            <option value="imported">Import time</option>
+            <option value="captured">Capture date</option>
+            <option value="name">File name</option>
+          </select>
+        </label>
+        <button id="lib-dir" title="Reverse order">↓</button>
+        <label>Tag
+          <select id="lib-tag"><option value="">All</option></select>
+        </label>
+        <span id="lib-count" class="hint"></span>
+      </div>
       <div id="source-grid" class="grid"></div>
     </section>
 
@@ -83,6 +97,10 @@
         </div>
         <p class="hint">Drag to orbit, scroll to zoom, right-drag to pan.
           Click a clip to preview it; double-click to add it to the timeline.</p>
+        <div class="row map-labels-opts">
+          <label><input type="checkbox" id="map-labels-on"> Nearest text</label>
+          <label>n <input type="number" id="map-labels-n" min="1" max="20" value="5"></label>
+        </div>
         <div id="map-selected" class="empty">No clip selected.</div>
       </aside>
     </section>
@@ -161,6 +179,7 @@
     </section>
   </main>
   <div id="toast"></div>
+  <datalist id="tag-suggestions"></datalist>
   <script type="module" src="app.js"></script>
 </body>
 </html>

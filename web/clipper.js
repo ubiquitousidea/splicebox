@@ -4,6 +4,7 @@
 
 import { api, $, el, fmtTime, toast } from "./api.js";
 import { state, on, emit, addClipToTimeline } from "./state.js";
+import { tagEditor } from "./tags.js";
 
 let src = null;        // the open source
 let clips = [];
@@ -209,7 +210,8 @@ function clipRow(c) {
     el("img", { src: `${c.thumb_url}?v=${c.in_t}-${c.out_t}`, loading: "lazy" }),
     el("div", {}, name,
       el("div", { class: "sub mono" },
-        src.kind === "video" ? `${fmtTime(c.in_t)} → ${fmtTime(c.out_t)}` : `${c.duration.toFixed(1)} s still`)),
+        src.kind === "video" ? `${fmtTime(c.in_t)} → ${fmtTime(c.out_t)}` : `${c.duration.toFixed(1)} s still`),
+      clipTagEditor(c)),
     el("div", { class: "actions" },
       el("button", {
         title: "Add to the active timeline",
@@ -229,6 +231,17 @@ function clipRow(c) {
         },
       }, "✕")),
   );
+}
+
+function clipTagEditor(c) {
+  return tagEditor({
+    tags: c.tags ?? [],
+    onSave: async (tags) => {
+      const out = await api.put(`/api/clips/${c.id}/tags`, { tags });
+      c.tags = out.tags;
+      return out.tags;
+    },
+  });
 }
 
 function renderMarks() {

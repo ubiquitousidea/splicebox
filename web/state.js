@@ -6,6 +6,7 @@
 //   "clips"      clips were created, edited or deleted
 //   "sources"    sources were uploaded or deleted
 //   "view"       a view was activated (detail: view name)
+//   "tags"       a source's or clip's tags were saved (refreshes suggestions)
 
 import { api } from "./api.js";
 

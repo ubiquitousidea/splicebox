@@ -7,6 +7,16 @@ mirrors. Each active item has an ffmpeg decoder piping raw RGB frames in. Each
 output frame is the crop of each layer, resized to the output size and blended
 by the layers' weights. The result is piped to an ffmpeg encoder.
 
+Python only touches as many pixels as it must. Before an item's decoder
+starts, `reader_plan` works out the region its crop will ever cover, and
+ffmpeg crops and scales to that region before piping. For a static crop (no
+keys, or one), that region is the crop itself at output size, so the frame
+reaches the encoder untouched. The integer crop box puts the frame at most
+half a source pixel from the fractional rect the preview draws. For a
+moving or zooming crop, the region is the rects' bounding box, scaled so that
+the tightest rect still has at least the output's height in rows. Each frame
+is then resized here from that smaller frame instead of from the full source.
+
 The audio pass happens first, as one ffmpeg filter graph that trims each
 item's audio (silence for images and silent videos) and joins the pieces with
 `acrossfade` where there is a transition and `concat` where there is a cut.
@@ -14,6 +24,7 @@ item's audio (silence for images and silent videos) and joins the pieces with
 `timing.starts` uses, so audio and video stay in step.
 """
 
+import math
 import shutil
 import subprocess
 from pathlib import Path
@@ -75,13 +86,60 @@ def build_audio(items: list[dict], sources: dict[int, dict], dest: Path) -> None
     media._run(args)
 
 
-def _composite(layers, frames, rects, size) -> np.ndarray:
-    out = None
-    for layer, frame, (x, y, w, h) in zip(layers, frames, rects):
-        img = Image.fromarray(frame).resize(size, Image.Resampling.BICUBIC, box=(x, y, x + w, y + h))
-        arr = np.asarray(img, dtype=np.float32)
-        out = arr * layer.weight if out is None else out + arr * layer.weight
-    return np.clip(out + 0.5, 0, 255).astype(np.uint8)
+def reader_plan(keys: list[dict], src: dict, local_t0: float, dur: float, fps: float,
+                aspect: float, out_size: tuple[int, int]):
+    """`(box, size, static)` for an item's FrameReader: what to crop to and scale to.
+
+    `box` is `(x, y, w, h)` in source pixels and covers the crop rect at every
+    output frame the reader will serve, from `local_t0` for `dur` seconds.
+    `static` means the crop never moves, so the box *is* the crop (rounded to
+    whole pixels) and the reader's frames are the output frames.
+    """
+    W, H = out_size
+    sw, sh = src["width"], src["height"]
+    n = max(1, math.ceil(dur * fps - 1e-6))
+    rects = [crop.crop_at(keys, local_t0 + k / fps, sw, sh, aspect) for k in range(n)]
+    first = rects[0]
+    if all(max(abs(a - b) for a, b in zip(r, first)) < 1e-6 for r in rects):
+        x, y, w, h = first
+        bw, bh = max(1, round(w)), max(1, round(h))
+        bx = min(max(0, round(x)), sw - bw)
+        by = min(max(0, round(y)), sh - bh)
+        return (bx, by, bw, bh), (W, H), True
+    x0 = max(0, math.floor(min(r[0] for r in rects)) - 1)
+    y0 = max(0, math.floor(min(r[1] for r in rects)) - 1)
+    x1 = min(sw, math.ceil(max(r[0] + r[2] for r in rects)) + 1)
+    y1 = min(sh, math.ceil(max(r[1] + r[3] for r in rects)) + 1)
+    bw, bh = x1 - x0, y1 - y0
+    s = min(1.0, H / min(r[3] for r in rects))
+    return (x0, y0, bw, bh), (max(1, round(bw * s)), max(1, round(bh * s))), False
+
+
+def _fit(frame: np.ndarray, rect, size) -> Image.Image:
+    """`frame`'s `rect` at `size`, skipping the resize when it already is that."""
+    x, y, w, h = rect
+    fh, fw = frame.shape[:2]
+    img = Image.fromarray(frame)
+    if (fw, fh) == size and max(abs(x), abs(y), abs(w - fw), abs(h - fh)) < 0.5:
+        return img
+    # Mapping into the reader's pixels can overshoot an edge by float slop,
+    # and PIL rejects a box even a hair outside the image.
+    x0, y0 = max(0.0, x), max(0.0, y)
+    x1, y1 = min(float(fw), x + w), min(float(fh), y + h)
+    return img.resize(size, Image.Resampling.BICUBIC, box=(x0, y0, x1, y1))
+
+
+def _composite(layers, frames, rects, size) -> bytes:
+    """The output frame as rgb24 bytes: one layer as is, two cross-faded."""
+    if len(layers) == 1:
+        x, y, w, h = rects[0]
+        fh, fw = frames[0].shape[:2]
+        if (fw, fh) == size and max(abs(x), abs(y), abs(w - fw), abs(h - fh)) < 0.5:
+            return frames[0].tobytes()
+        return _fit(frames[0], rects[0], size).tobytes()
+    back, front = (_fit(f, r, size) for f, r in zip(frames, rects))
+    # Image.blend is back·(1−a) + front·a in C; the weights already sum to 1.
+    return Image.blend(back, front, float(layers[1].weight)).tobytes()
 
 
 def render(timeline_id: int, dest: Path, on_progress=None) -> Path:
@@ -127,14 +185,23 @@ def render(timeline_id: int, dest: Path, on_progress=None) -> Path:
                         if layer.index not in readers:
                             # Start the decoder at this item's local time so its
                             # frame grid lines up with the output's.
-                            readers[layer.index] = media.FrameReader(
-                                src, it["in_t"] + layer.local_t,
-                                timing.item_duration(it) - layer.local_t, fps)
+                            remaining = timing.item_duration(it) - layer.local_t
+                            box, size, static = reader_plan(it["crop_keys"], src, layer.local_t,
+                                                            remaining, fps, aspect, (W, H))
+                            rd = media.FrameReader(
+                                src, it["in_t"] + layer.local_t, remaining, fps, box, size)
+                            rd.static = static
+                            readers[layer.index] = rd
                         rd = readers[layer.index]
                         frames.append(rd.read())
-                        rects.append(crop.crop_at(it["crop_keys"], layer.local_t, rd.w, rd.h, aspect))
+                        if rd.static:
+                            rects.append((0.0, 0.0, rd.w, rd.h))
+                        else:
+                            rect = crop.crop_at(it["crop_keys"], layer.local_t,
+                                                src["width"], src["height"], aspect)
+                            rects.append(rd.map_rect(*rect))
                     try:
-                        enc.stdin.write(_composite(layers, frames, rects, (W, H)).tobytes())
+                        enc.stdin.write(_composite(layers, frames, rects, (W, H)))
                     except BrokenPipeError:
                         break
                     if on_progress and (f % 10 == 0 or f == n_frames - 1):
