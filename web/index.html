@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>splicebox</title>
+  <link rel="stylesheet" href="style.css">
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+    }
+  }
+  </script>
+</head>
+<body>
+  <header>
+    <div class="brand">splice<span>box</span></div>
+    <nav id="tabs">
+      <button data-view="library" class="active">Library</button>
+      <button data-view="clipper">Clipper</button>
+      <button data-view="map">Clip map</button>
+      <button data-view="timeline">Timeline</button>
+    </nav>
+    <label class="active-timeline">Timeline
+      <select id="timeline-select"></select>
+    </label>
+  </header>
+
+  <main>
+    <!-- ================= Library ================= -->
+    <section id="view-library" class="view active">
+      <div id="dropzone">
+        <p><strong>Drop images or videos here</strong> or
+          <label class="link">choose files<input id="file-input" type="file" multiple
+            accept="video/*,image/*" hidden></label></p>
+        <div id="upload-progress" hidden><div></div></div>
+      </div>
+      <div id="source-grid" class="grid"></div>
+    </section>
+
+    <!-- ================= Clipper ================= -->
+    <section id="view-clipper" class="view">
+      <div class="clipper-main">
+        <div class="player-wrap">
+          <video id="clip-video" preload="auto" playsinline></video>
+          <img id="clip-image" alt="" hidden>
+          <div id="clip-empty" class="empty">Open a source from the Library.</div>
+        </div>
+        <div class="transport">
+          <button id="clip-play" title="Play / pause (space)">▶</button>
+          <span id="clip-time" class="mono">0:00.00 / 0:00.00</span>
+          <span class="marks mono">in <b id="clip-in">—</b> · out <b id="clip-out">—</b></span>
+          <span class="keys">
+            <kbd>i</kbd> in · <kbd>o</kbd> out · <kbd>e</kbd> extract ·
+            <kbd>space</kbd> play · <kbd>←</kbd><kbd>→</kbd> frame · <kbd>⇧</kbd>+<kbd>←</kbd><kbd>→</kbd> 1 s
+          </span>
+        </div>
+        <div id="filmstrip" tabindex="0">
+          <div id="filmstrip-img"></div>
+          <div id="filmstrip-range"></div>
+          <div id="filmstrip-clips"></div>
+          <div id="filmstrip-head"></div>
+        </div>
+      </div>
+      <aside class="clipper-side">
+        <h3 id="clipper-title">Clips</h3>
+        <ul id="clip-list" class="clip-list"></ul>
+      </aside>
+    </section>
+
+    <!-- ================= Map ================= -->
+    <section id="view-map" class="view">
+      <div id="map-canvas-wrap">
+        <div id="map-tooltip" hidden></div>
+        <div id="map-status" class="overlay-status"></div>
+      </div>
+      <aside class="map-side">
+        <div class="seg" id="map-method">
+          <button data-method="tsne" class="active">t-SNE</button>
+          <button data-method="pca">PCA</button>
+        </div>
+        <p class="hint">Drag to orbit, scroll to zoom, right-drag to pan.
+          Click a clip to preview it; double-click to add it to the timeline.</p>
+        <div id="map-selected" class="empty">No clip selected.</div>
+      </aside>
+    </section>
+
+    <!-- ================= Timeline ================= -->
+    <section id="view-timeline" class="view">
+      <div class="tl-top">
+        <div class="preview-col">
+          <div id="preview-stage"><canvas id="preview-canvas"></canvas></div>
+          <div class="transport">
+            <button id="pv-play" title="Play / pause (space)">▶</button>
+            <span id="pv-time" class="mono">0:00.00 / 0:00.00</span>
+          </div>
+        </div>
+        <div class="tl-settings">
+          <h3>Timeline</h3>
+          <div id="tl-none" class="empty">No timeline yet.</div>
+          <form id="tl-form">
+            <label>Name <input name="name" required></label>
+            <label>Aspect
+              <select name="aspect">
+                <option value="16:9">16:9 landscape</option>
+                <option value="9:16">9:16 vertical</option>
+                <option value="1:1">1:1 square</option>
+                <option value="4:5">4:5 portrait</option>
+                <option value="239:100">2.39:1 scope</option>
+              </select>
+            </label>
+            <label>Height <select name="height">
+              <option>2160</option><option selected>1080</option><option>720</option><option>480</option>
+            </select></label>
+            <label>FPS <select name="fps">
+              <option>24</option><option>25</option><option selected>30</option><option>60</option>
+            </select></label>
+            <div class="row">
+              <span id="tl-size" class="mono"></span>
+              <button type="submit">Save</button>
+            </div>
+          </form>
+          <div class="row">
+            <button id="tl-new">New timeline</button>
+            <button id="tl-delete" class="danger">Delete</button>
+          </div>
+          <h3>Export</h3>
+          <button id="tl-export" class="primary">Export movie</button>
+          <ul id="export-list"></ul>
+        </div>
+      </div>
+      <div id="track-wrap">
+        <div id="track-ruler"></div>
+        <div id="track"></div>
+        <div id="track-head"></div>
+      </div>
+      <div id="crop-panel" hidden>
+        <div class="crop-head">
+          <h3>Crop: <span id="crop-title"></span></h3>
+          <span class="keys"><kbd>k</kbd> set key at playhead · drag frame to move ·
+            scroll or drag corner to zoom · <kbd>Del</kbd> remove key</span>
+          <button id="crop-close">Done</button>
+        </div>
+        <div class="crop-body">
+          <div id="crop-stage">
+            <canvas id="crop-canvas"></canvas>
+          </div>
+          <div class="crop-track-wrap">
+            <div id="crop-track"><div id="crop-track-head"></div></div>
+            <div class="row">
+              <span id="crop-time" class="mono"></span>
+              <button id="crop-key">Set key (k)</button>
+              <button id="crop-del">Delete key</button>
+              <button id="crop-reset">Reset</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+  <div id="toast"></div>
+  <script type="module" src="app.js"></script>
+</body>
+</html>
