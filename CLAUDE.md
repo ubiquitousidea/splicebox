@@ -19,7 +19,7 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt   # Python 3.
 
 There is no linter, formatter or JS build configured.
 
-Some tests skip themselves when a dependency is missing. Integration tests need `ffmpeg`. `test_crop.py`'s JS check needs `node`. `test_embed.py` (marked `slow`) needs `data/models/clip_vit_b32_vision.onnx`. `tests/conftest.py` points `SPLICEBOX_DATA` at a temp dir before `server.db` is imported, so tests never touch the real `data/`. Without the model on disk it also points `SPLICEBOX_CLIP_MODEL` at a missing path, so tests never trigger the ~350 MB download.
+Some tests skip themselves when a dependency is missing. Integration tests need `ffmpeg`. The JS checks in `test_crop.py` and `test_motion.py` need `node`. `test_embed.py` (marked `slow`) needs `data/models/clip_vit_b32_vision.onnx`. `tests/conftest.py` points `SPLICEBOX_DATA` at a temp dir before `server.db` is imported, so tests never touch the real `data/`. Without the model on disk it also points `SPLICEBOX_CLIP_MODEL` at a missing path, so tests never trigger the ~350 MB download.
 
 ## Architecture
 
@@ -39,6 +39,7 @@ Some tests skip themselves when a dependency is missing. Integration tests need 
 - Proxies: if a source is still `proxy_state = 'pending'` at startup, it is re-queued.
 - Exports (`jobs.py` → `render.py`): one thread per export, with progress written to the `exports` table so a client polling after a restart still gets an answer. At startup, any export still marked `running` is set to `error`.
 - Embedding (`embed_job.py`): one pass over the whole library, idempotent, and only a cache warmer. `GET /api/clips/map` starts the job when clips are missing vectors and reports them as `pending`; the page polls. Changing a clip's in or out point sets its embedding to NULL and restarts the job.
+- Motion (`motion.py`): a one-worker pool, with job state only in memory; results land in the `motion` table. See **Motion** below.
 
 **Export** (`render.py`): audio is rendered first, as one ffmpeg filter graph (`acrossfade` at transitions, `concat` at cuts). Video is composited frame by frame in Python. Each visible layer gets its own ffmpeg decoder piping raw RGB. `reader_plan` makes that decoder crop and scale first: a static crop arrives at exactly output size and passes straight through, while a moving crop arrives as the rects' bounding box, scaled so the tightest rect keeps ≥ output rows. `FrameReader.map_rect` maps source-pixel crop rects into the reader's pixels. Cross-fades blend with `Image.blend`. It uses the same `timing`/`crop` code as the preview mirrors. The export is authoritative; `web/preview.js` is a best-effort canvas monitor.
 

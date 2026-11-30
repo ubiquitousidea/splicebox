@@ -108,7 +108,8 @@ server/
 web/             vanilla JS modules; three.js from a CDN for the map
   tags.js        the tag chip editor shared by library, clipper and map
   timing.js, crop.js mirror timing.py / crop.py (tests check crop against a shared fixture)
-tests/           pytest; integration tests need ffmpeg, the embedding test needs the model
+  motion.js      motion threshold → clip ranges, default threshold (JS only, no Python twin)
+tests/           pytest; integration tests need ffmpeg, JS checks need node, the embedding test needs the model
 ```
 
 The CLIP and t-SNE code is adapted from the `picky` project.
