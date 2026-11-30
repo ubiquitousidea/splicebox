@@ -5,6 +5,7 @@ import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { api, $, el, fmtTime, toast } from "./api.js";
 import { state, on, addClipToTimeline } from "./state.js";
+import { tagEditor } from "./tags.js";
 
 const SCALE = 6;        // unit cube → world units
 const SPRITE = 1.2;     // sprite long edge, world units
@@ -20,6 +21,12 @@ let raf = null;
 let statusTimer = null;
 const textures = new Map();
 const loader = new THREE.TextureLoader();
+
+// "Nearest text": the selected clip's closest stock phrases (server/labels.py).
+const LABELS_KEY = "splicebox.mapLabels";
+let labelOpts = { on: false, n: 5 };
+try { labelOpts = { ...labelOpts, ...JSON.parse(localStorage.getItem(LABELS_KEY) || "{}") }; } catch {}
+let labelSeq = 0;
 
 export function init() {
   const wrap = $("map-canvas-wrap");
@@ -72,6 +79,21 @@ export function init() {
     };
   }
   on("clips", () => { if (state.view === "map") load(); });
+
+  const labelsBox = $("map-labels-on");
+  const num = $("map-labels-n");
+  labelsBox.checked = labelOpts.on;
+  num.value = String(labelOpts.n);
+  num.disabled = !labelOpts.on;
+  const changed = () => {
+    const n = Math.round(Number(num.value));
+    labelOpts = { on: labelsBox.checked, n: Number.isFinite(n) ? Math.min(20, Math.max(1, n)) : 5 };
+    num.disabled = !labelOpts.on;
+    try { localStorage.setItem(LABELS_KEY, JSON.stringify(labelOpts)); } catch {}
+    if (selected) renderLabels(selected.userData.point);
+  };
+  labelsBox.addEventListener("change", changed);
+  num.addEventListener("change", changed);
 }
 
 export function show() {
@@ -283,5 +305,60 @@ function showSelected(p) {
           document.querySelector('#tabs button[data-view="clipper"]').click();
         },
       }, "Open source")),
+    tagEditor({
+      tags: p.tags ?? [],
+      onSave: async (tags) => {
+        const out = await api.put(`/api/clips/${p.id}/tags`, { tags });
+        p.tags = out.tags;
+        return out.tags;
+      },
+    }),
+    el("div", { class: "labels-slot" }),
+  );
+  renderLabels(p);
+}
+
+// `quiet` re-checks a pending clip without flashing the loading line.
+async function renderLabels(p, quiet = false) {
+  const slot = $("map-selected").querySelector(".labels-slot");
+  if (!slot) return;
+  const seq = ++labelSeq;
+  if (!labelOpts.on) { slot.replaceChildren(); return; }
+  if (!quiet) slot.replaceChildren(el("div", { class: "hint" }, "Finding nearest text…"));
+  let data;
+  try {
+    data = await api.get(`/api/clips/${p.id}/labels?n=${labelOpts.n}`);
+  } catch (err) {
+    if (seq === labelSeq) slot.replaceChildren(el("div", { class: "hint" }, `Nearest text failed: ${err.message}`));
+    return;
+  }
+  // The selection (or the options) changed while this was in flight.
+  if (seq !== labelSeq) return;
+  if (!data.available) {
+    slot.replaceChildren(el("div", { class: "hint" }, "No text vocabulary available."));
+    return;
+  }
+  if (data.pending) {
+    slot.replaceChildren(el("div", { class: "hint" }, "This clip isn't embedded yet. Waiting for it…"));
+    // The server has started the embed job; check again until it lands, unless
+    // the selection, the options or the view changed in the meantime.
+    setTimeout(() => {
+      if (seq === labelSeq && state.view === "map" && slot.isConnected) renderLabels(p, true);
+    }, 2000);
+    return;
+  }
+  // Image-text cosines crowd into a band ~0.05 wide, so bars measured from 0
+  // would all look full; measure them over that band below the top score.
+  const top = data.labels[0]?.score ?? 0;
+  const base = top - 0.05;
+  const barPct = (s) => Math.max(4, Math.min(100, ((s - base) / (top - base)) * 100));
+  slot.replaceChildren(
+    el("h3", { style: { marginTop: "12px" } }, "Nearest text"),
+    el("ol", { class: "labels" }, ...data.labels.map((l) => el("li", {},
+      el("span", {}, l.text),
+      el("span", { class: "score mono" }, l.score.toFixed(2)),
+      el("div", { class: "bar" }, el("div", { style: { width: `${barPct(l.score)}%` } }))))),
+    el("div", { class: "hint", style: { marginTop: "6px" } },
+      "The closest of ~850 stock phrases by CLIP cosine. There is always a closest one, so compare the scores rather than trusting the top match."),
   );
 }

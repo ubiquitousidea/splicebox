@@ -5,18 +5,19 @@ Run with:  .venv/bin/uvicorn server.main:app --reload
 
 import math
 import shutil
+import threading
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 import numpy as np
-from fastapi import FastAPI, HTTPException, Request, UploadFile
+from fastapi import FastAPI, HTTPException, Query, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, FiniteFloat
 
-from . import crop, db, embed_job, jobs, media, projection, render, timing
+from . import crop, db, embed_job, jobs, labels, media, motion, projection, render, timing
 
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 IMAGE_CLIP_SECONDS = 4.0
@@ -30,6 +31,9 @@ async def lifespan(app: FastAPI):
     for s in db.list_sources():
         if s["proxy_state"] == "pending":
             media.queue_proxy(s["id"])
+    # Sources imported before capture dates were recorded get them in the background.
+    threading.Thread(target=media.backfill_capture_dates,
+                     name="splicebox-capture-dates", daemon=True).start()
     yield
 
 
@@ -57,25 +61,46 @@ def _404(what: str):
 
 # ---------- sources ----------
 
-def _source_out(s: dict) -> dict:
+def _source_out(s: dict, tags: dict | None = None) -> dict:
     s = dict(s)
     s.pop("path", None)
     s.pop("proxy_path", None)
     s["playable"] = s["proxy_state"] in ("none", "ready")
+    s["captured_at"] = s.get("captured_at") or None  # '' = probed, none found
+    t = tags or {"tags": [], "clip_tags": []}
+    s["tags"], s["clip_tags"] = t["tags"], t["clip_tags"]
     return s
 
 
 @app.get("/api/sources")
 def list_sources():
-    return [_source_out(s) for s in db.list_sources()]
+    sources = db.list_sources()
+    tags = db.tags_for_sources([s["id"] for s in sources])
+    return [_source_out(s, tags[s["id"]]) for s in sources]
 
 
 @app.get("/api/sources/{source_id}")
 def get_source(source_id: int):
     s = db.get_source(source_id) or _404("source")
-    out = _source_out(s)
+    out = _source_out(s, db.tags_for_sources([source_id])[source_id])
     out["clip_count"] = len(db.list_clips(source_id))
     return out
+
+
+class TagsIn(BaseModel):
+    tags: list[str] = Field(max_length=50)
+
+
+@app.put("/api/sources/{source_id}/tags")
+def put_source_tags(source_id: int, body: TagsIn):
+    db.get_source(source_id) or _404("source")
+    db.set_source_tags(source_id, body.tags)
+    return get_source(source_id)
+
+
+@app.get("/api/tags")
+def list_tags():
+    return db.list_tags()
 
 
 @app.post("/api/sources")
@@ -155,6 +180,28 @@ def filmstrip_image(source_id: int, n: int = 40):
     return FileResponse(path, media_type="image/jpeg")
 
 
+class MotionIn(BaseModel):
+    stride: int = Field(ge=1, le=motion.MAX_STRIDE)
+
+
+def _motion_source(source_id: int) -> dict:
+    s = db.get_source(source_id) or _404("source")
+    if s["kind"] != "video":
+        raise HTTPException(400, "only videos can be analyzed for motion")
+    return s
+
+
+@app.get("/api/sources/{source_id}/motion")
+def get_motion(source_id: int, stride: int = Query(ge=1, le=motion.MAX_STRIDE)):
+    """Cached motion values for this stride, or the state of the job computing them."""
+    return motion.status(_motion_source(source_id), stride)
+
+
+@app.post("/api/sources/{source_id}/motion")
+def start_motion(source_id: int, body: MotionIn):
+    return motion.start(_motion_source(source_id), body.stride)
+
+
 # ---------- clips ----------
 
 class ClipIn(BaseModel):
@@ -170,13 +217,20 @@ class ClipPatch(BaseModel):
     out_t: FiniteFloat | None = None
 
 
-def _clip_out(c: dict) -> dict:
+def _clip_out(c: dict, tags: list[str] | None = None) -> dict:
     c = dict(c)
     c.pop("thumb_path", None)
     c["duration"] = c["out_t"] - c["in_t"]
     c["embedded"] = bool(c["embedded"])
     c["thumb_url"] = f"/api/clips/{c['id']}/thumb.jpg"
+    c["tags"] = tags if tags is not None else db.tags_for_clips([c["id"]])[c["id"]]
     return c
+
+
+def _clips_out(clips: list[dict]) -> list[dict]:
+    """`_clip_out` for many clips, with one tag query for all of them."""
+    tags = db.tags_for_clips([c["id"] for c in clips])
+    return [_clip_out(c, tags[c["id"]]) for c in clips]
 
 
 def _validate_range(src: dict, in_t: float, out_t: float) -> None:
@@ -201,7 +255,7 @@ def _create_clip(source_id: int, name: str, in_t: float, out_t: float) -> dict:
 
 @app.get("/api/clips")
 def list_clips(source_id: int | None = None):
-    return [_clip_out(c) for c in db.list_clips(source_id)]
+    return _clips_out(db.list_clips(source_id))
 
 
 @app.post("/api/clips")
@@ -239,6 +293,28 @@ def delete_clip(clip_id: int):
     if clip["thumb_path"]:
         media.abs_path(clip["thumb_path"]).unlink(missing_ok=True)
     return {"ok": True}
+
+
+@app.put("/api/clips/{clip_id}/tags")
+def put_clip_tags(clip_id: int, body: TagsIn):
+    db.get_clip(clip_id) or _404("clip")
+    db.set_clip_tags(clip_id, body.tags)
+    return _clip_out(db.get_clip(clip_id))
+
+
+@app.get("/api/clips/{clip_id}/labels")
+def clip_labels(clip_id: int, n: int = Query(5, ge=1, le=50)):
+    """The stock phrases nearest this clip's CLIP vector (see labels.py)."""
+    db.get_clip(clip_id) or _404("clip")
+    blob = db.get_clip_embedding(clip_id)
+    if blob is None:
+        embed_job.start()
+        return {"available": labels.vocabulary() is not None, "pending": True, "labels": []}
+    found = labels.nearest(np.frombuffer(blob, dtype=np.float32), n)
+    if found is None:
+        return {"available": False, "pending": False, "labels": []}
+    return {"available": True, "pending": False,
+            "labels": [{"text": t, "score": round(s, 4)} for t, s in found]}
 
 
 @app.get("/api/clips/{clip_id}/thumb.jpg")
@@ -283,8 +359,7 @@ def clip_map(method: str = "tsne"):
     stacked = np.vstack([np.frombuffer(vectors[c["id"]], dtype=np.float32) for c in done])
     coords, layout = projection.projected(stacked, [c["id"] for c in done], method)
     points = []
-    for c, (x, y, z) in zip(done, coords):
-        out = _clip_out(c)
+    for out, (x, y, z) in zip(_clips_out(done), coords):
         out.update(x=float(x), y=float(y), z=float(z))
         points.append(out)
     return {"method": method, "points": points, "layout": layout, "pending": pending}

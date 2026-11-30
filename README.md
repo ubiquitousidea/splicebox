@@ -32,6 +32,13 @@ play natively (ProRes, HEVC in .mov, 10-bit, etc.) get an H.264 proxy for
 playback, and exports always read the original. Each image becomes a 4-second
 clip right away.
 
+Sort the library by capture date (read from the file's metadata: QuickTime
+`creationdate`/`creation_time`, or EXIF `DateTimeOriginal` for photos), file
+name or import time, and flip the order with the arrow. Type keyword tags into a
+card's `+ tag` box: Enter or comma adds a tag, Backspace in an empty box
+removes the last one. A source also shows its clips' tags as dashed chips. The
+Tag menu filters the library by a source's own tags plus its clips' tags.
+
 **Clipper.** Click a source to open it. Scrub on the thumbnail filmstrip.
 
 | key | action |
@@ -45,11 +52,28 @@ clip right away.
 
 Clips are stored as references (source, in, out), not as new video files.
 Double-click a clip's name to rename it. `+TL` adds it to the active timeline.
+Each clip row has its own tag box.
+
+**Motion.** Under the filmstrip, pick how often to sample (every 1 to 30
+frames) and press **Analyze motion**. At each sample, splicebox measures how
+much the frame changed from the frame just before it. That is the mean absolute
+difference of a small grayscale copy, from 0 to 1, so the values stay on one
+scale whatever rate you pick. The curve appears under the filmstrip, with a
+histogram of the values next to the controls. The threshold starts at an
+automatic still/moving split. Drag it on the histogram, or drag the dashed line
+on the curve. Blue bands show the stretches above the threshold. **Merge gaps
+<** joins stretches that are close together, and **Min clip** drops short
+spikes. **Extract N clips** turns each band into a clip. Results are cached per
+source and rate, so reopening a source shows its curve right away.
 
 **Clip map.** Each clip is embedded with CLIP by averaging the vectors of 8
 frames sampled across it. Then t-SNE (or PCA) places the whole library in 3D.
 Drag to orbit, scroll to zoom, click to preview, and double-click to add a clip
-to the timeline.
+to the timeline. You can tag the selected clip from its panel. Tick **Nearest
+text** to list the n stock phrases closest to its CLIP vector, from a
+~850-phrase vocabulary of scenes and subjects (`server/label_vectors.npz`, built
+in `picky`). There is always a nearest phrase, so read the scores against each
+other.
 
 **Timeline.** Each timeline has its own aspect ratio, height and frame rate.
 - Drag nodes to reorder them.
@@ -71,15 +95,18 @@ Cross-fades blend the audio as well as the picture.
 ```
 server/
   main.py        HTTP API + static files
-  db.py          SQLite schema and queries
+  db.py          SQLite schema and queries (incl. tags)
   media.py       ffprobe, proxies, frame grabs, filmstrips, raw frame decoding
   embed.py       CLIP embeddings (image and clip)   embed_job.py  background embedding
+  labels.py      nearest stock phrases to a clip's vector (label_vectors.npz)
   projection.py  t-SNE / PCA to 3D, cached by input fingerprint
   timing.py      where items sit in time; what's visible at time t
   crop.py        crop keyframe interpolation
   render.py      export: Python-composited video + ffmpeg audio graph
   jobs.py        export jobs
+  motion.py      per-frame motion analysis jobs (cached in SQLite)
 web/             vanilla JS modules; three.js from a CDN for the map
+  tags.js        the tag chip editor shared by library, clipper and map
   timing.js, crop.js mirror timing.py / crop.py (tests check crop against a shared fixture)
 tests/           pytest; integration tests need ffmpeg, the embedding test needs the model
 ```

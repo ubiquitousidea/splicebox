@@ -36,6 +36,7 @@ CREATE TABLE IF NOT EXISTS sources (
   duration REAL NOT NULL,      -- seconds; 0 for images
   fps REAL NOT NULL,           -- 0 for images
   has_audio INTEGER NOT NULL DEFAULT 0,
+  captured_at TEXT,            -- ISO capture time from metadata; '' = none found, NULL = not probed
   created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS clips (
@@ -84,6 +85,25 @@ CREATE TABLE IF NOT EXISTS projections (
   coords BLOB NOT NULL,        -- float32 (n, 3), in the order the fit was given
   created_at TEXT NOT NULL
 );
+-- Keyword tags. Names are normalized (see normalize_tags) before they get here.
+-- A source's *effective* tags also include its clips' tags; that union is
+-- computed on read (tags_for_sources), never stored.
+CREATE TABLE IF NOT EXISTS tags (
+  id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE
+);
+CREATE TABLE IF NOT EXISTS source_tags (
+  source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+  tag_id INTEGER NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
+  PRIMARY KEY (source_id, tag_id)
+);
+CREATE TABLE IF NOT EXISTS clip_tags (
+  clip_id INTEGER NOT NULL REFERENCES clips(id) ON DELETE CASCADE,
+  tag_id INTEGER NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
+  PRIMARY KEY (clip_id, tag_id)
+);
+CREATE INDEX IF NOT EXISTS clip_tags_tag ON clip_tags(tag_id);
+CREATE INDEX IF NOT EXISTS source_tags_tag ON source_tags(tag_id);
 CREATE TABLE IF NOT EXISTS exports (
   id INTEGER PRIMARY KEY,
   timeline_id INTEGER NOT NULL REFERENCES timelines(id) ON DELETE CASCADE,
@@ -94,6 +114,16 @@ CREATE TABLE IF NOT EXISTS exports (
   error TEXT,
   created_at TEXT NOT NULL
 );
+-- Motion analysis of a video source (see motion.py), one row per sampling stride.
+CREATE TABLE IF NOT EXISTS motion (
+  source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+  stride INTEGER NOT NULL,     -- a sample every `stride` frames
+  version INTEGER NOT NULL,    -- motion._VERSION that computed it
+  fps REAL NOT NULL,           -- sample k sits at k * stride / fps seconds
+  vals BLOB NOT NULL,          -- float32 per sample, 0..1
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (source_id, stride)
+);
 """
 
 
@@ -101,11 +131,26 @@ def now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+# Columns added after a table first shipped. `CREATE TABLE IF NOT EXISTS`
+# leaves an existing table alone, so these are added by hand; additive only.
+_ADDED_COLUMNS = [
+    ("sources", "captured_at", "TEXT"),
+]
+
+
+def _add_column_if_missing(conn, table: str, col: str, decl: str) -> None:
+    have = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
+    if col not in have:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
+
+
 def init() -> None:
     for d in (DATA_DIR, ORIGINALS_DIR, PROXIES_DIR, CACHE_DIR, MODELS_DIR, EXPORTS_DIR):
         d.mkdir(parents=True, exist_ok=True)
     with connect() as conn:
         conn.executescript(SCHEMA)
+        for table, col, decl in _ADDED_COLUMNS:
+            _add_column_if_missing(conn, table, col, decl)
         conn.execute("PRAGMA journal_mode = WAL")
 
 
@@ -142,9 +187,10 @@ def _exec(sql: str, args=()) -> int:
 def add_source(**f) -> int:
     return _exec(
         "INSERT INTO sources (kind, name, path, proxy_path, proxy_state, width, height,"
-        " duration, fps, has_audio, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        " duration, fps, has_audio, captured_at, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
         (f["kind"], f["name"], f["path"], f.get("proxy_path"), f.get("proxy_state", "none"),
-         f["width"], f["height"], f["duration"], f["fps"], int(f["has_audio"]), now()),
+         f["width"], f["height"], f["duration"], f["fps"], int(f["has_audio"]),
+         f.get("captured_at") or "", now()),
     )
 
 
@@ -167,7 +213,18 @@ def set_proxy(source_id: int, state: str, proxy_path: str | None = None) -> None
 
 
 def delete_source(source_id: int) -> None:
-    _exec("DELETE FROM sources WHERE id = ?", (source_id,))
+    with connect() as conn:
+        conn.execute("DELETE FROM sources WHERE id = ?", (source_id,))
+        _prune_tags(conn)
+
+
+def set_captured_at(source_id: int, value: str | None) -> None:
+    _exec("UPDATE sources SET captured_at = ? WHERE id = ?", (value or "", source_id))
+
+
+def sources_missing_capture() -> list[dict]:
+    """Sources imported before capture dates were recorded (NULL, not '')."""
+    return _all("SELECT * FROM sources WHERE captured_at IS NULL")
 
 
 # ---------- clips ----------
@@ -214,7 +271,14 @@ def update_clip(clip_id: int, **fields) -> None:
 
 
 def delete_clip(clip_id: int) -> None:
-    _exec("DELETE FROM clips WHERE id = ?", (clip_id,))
+    with connect() as conn:
+        conn.execute("DELETE FROM clips WHERE id = ?", (clip_id,))
+        _prune_tags(conn)
+
+
+def get_clip_embedding(clip_id: int) -> bytes | None:
+    row = _one("SELECT embedding FROM clips WHERE id = ?", (clip_id,))
+    return row["embedding"] if row else None
 
 
 def get_clip_embeddings() -> dict[int, bytes]:
@@ -235,6 +299,106 @@ def set_clip_embedding_if_range(
             (blob, clip_id, in_t, out_t),
         )
         return cur.rowcount > 0
+
+
+# ---------- tags ----------
+
+MAX_TAG_LEN = 64
+
+
+def normalize_tags(names) -> list[str]:
+    """Trimmed, whitespace-collapsed, lowercased, deduped (first wins), no empties."""
+    out: list[str] = []
+    for n in names:
+        t = " ".join(str(n).split()).lower()[:MAX_TAG_LEN].strip()
+        if t and t not in out:
+            out.append(t)
+    return out
+
+
+def _prune_tags(conn) -> None:
+    conn.execute(
+        "DELETE FROM tags WHERE id NOT IN (SELECT tag_id FROM source_tags)"
+        " AND id NOT IN (SELECT tag_id FROM clip_tags)"
+    )
+
+
+def _set_tags(link_table: str, owner_col: str, owner_id: int, names) -> list[str]:
+    names = normalize_tags(names)
+    with connect() as conn:
+        conn.execute(f"DELETE FROM {link_table} WHERE {owner_col} = ?", (owner_id,))
+        for n in names:
+            conn.execute("INSERT OR IGNORE INTO tags (name) VALUES (?)", (n,))
+            conn.execute(
+                f"INSERT OR IGNORE INTO {link_table} ({owner_col}, tag_id)"
+                " SELECT ?, id FROM tags WHERE name = ?",
+                (owner_id, n),
+            )
+        _prune_tags(conn)
+    return names
+
+
+def set_source_tags(source_id: int, names) -> list[str]:
+    return _set_tags("source_tags", "source_id", source_id, names)
+
+
+def set_clip_tags(clip_id: int, names) -> list[str]:
+    return _set_tags("clip_tags", "clip_id", clip_id, names)
+
+
+def _placeholders(ids) -> str:
+    return ",".join("?" * len(ids))
+
+
+def tags_for_clips(clip_ids) -> dict[int, list[str]]:
+    ids = list(clip_ids)
+    out: dict[int, list[str]] = {i: [] for i in ids}
+    if not ids:
+        return out
+    rows = _all(
+        f"SELECT ct.clip_id, t.name FROM clip_tags ct JOIN tags t ON t.id = ct.tag_id"
+        f" WHERE ct.clip_id IN ({_placeholders(ids)}) ORDER BY t.name",
+        ids,
+    )
+    for r in rows:
+        out[r["clip_id"]].append(r["name"])
+    return out
+
+
+def tags_for_sources(source_ids) -> dict[int, dict[str, list[str]]]:
+    """Each source's own `tags`, and `clip_tags`: its clips' tags it doesn't have itself."""
+    ids = list(source_ids)
+    out = {i: {"tags": [], "clip_tags": []} for i in ids}
+    if not ids:
+        return out
+    ph = _placeholders(ids)
+    own = _all(
+        f"SELECT st.source_id, t.name FROM source_tags st JOIN tags t ON t.id = st.tag_id"
+        f" WHERE st.source_id IN ({ph}) ORDER BY t.name",
+        ids,
+    )
+    for r in own:
+        out[r["source_id"]]["tags"].append(r["name"])
+    inherited = _all(
+        f"SELECT DISTINCT c.source_id, t.name FROM clips c"
+        f" JOIN clip_tags ct ON ct.clip_id = c.id JOIN tags t ON t.id = ct.tag_id"
+        f" WHERE c.source_id IN ({ph}) ORDER BY t.name",
+        ids,
+    )
+    for r in inherited:
+        entry = out[r["source_id"]]
+        if r["name"] not in entry["tags"]:
+            entry["clip_tags"].append(r["name"])
+    return out
+
+
+def list_tags() -> list[dict]:
+    return _all(
+        "SELECT t.name,"
+        " (SELECT COUNT(*) FROM source_tags st WHERE st.tag_id = t.id) AS sources,"
+        " (SELECT COUNT(*) FROM clip_tags ct WHERE ct.tag_id = t.id) AS clips"
+        " FROM tags t ORDER BY t.name"
+    )
 
 
 # ---------- timelines ----------
@@ -405,4 +569,21 @@ def get_export(export_id: int) -> dict | None:
 def list_exports(timeline_id: int) -> list[dict]:
     return _all(
         "SELECT * FROM exports WHERE timeline_id = ? ORDER BY id DESC", (timeline_id,)
+    )
+
+
+# ---------- motion (see motion.py) ----------
+
+def get_motion(source_id: int, stride: int, version: int) -> dict | None:
+    return _one(
+        "SELECT * FROM motion WHERE source_id = ? AND stride = ? AND version = ?",
+        (source_id, stride, version),
+    )
+
+
+def set_motion(source_id: int, stride: int, version: int, fps: float, vals: bytes) -> None:
+    _exec(
+        "INSERT OR REPLACE INTO motion (source_id, stride, version, fps, vals, created_at)"
+        " VALUES (?,?,?,?,?,?)",
+        (source_id, stride, version, fps, vals, now()),
     )
