@@ -318,12 +318,13 @@ function showSelected(p) {
   renderLabels(p);
 }
 
-async function renderLabels(p) {
+// `quiet` re-checks a pending clip without flashing the loading line.
+async function renderLabels(p, quiet = false) {
   const slot = $("map-selected").querySelector(".labels-slot");
   if (!slot) return;
   const seq = ++labelSeq;
   if (!labelOpts.on) { slot.replaceChildren(); return; }
-  slot.replaceChildren(el("div", { class: "hint" }, "Finding nearest text…"));
+  if (!quiet) slot.replaceChildren(el("div", { class: "hint" }, "Finding nearest text…"));
   let data;
   try {
     data = await api.get(`/api/clips/${p.id}/labels?n=${labelOpts.n}`);
@@ -338,7 +339,12 @@ async function renderLabels(p) {
     return;
   }
   if (data.pending) {
-    slot.replaceChildren(el("div", { class: "hint" }, "This clip isn't embedded yet."));
+    slot.replaceChildren(el("div", { class: "hint" }, "This clip isn't embedded yet. Waiting for it…"));
+    // The server has started the embed job; check again until it lands, unless
+    // the selection, the options or the view changed in the meantime.
+    setTimeout(() => {
+      if (seq === labelSeq && state.view === "map" && slot.isConnected) renderLabels(p, true);
+    }, 2000);
     return;
   }
   // Image-text cosines crowd into a band ~0.05 wide, so bars measured from 0

@@ -182,3 +182,19 @@ def test_labels_endpoint(client, image_source, tiny_vocab, monkeypatch):
 
     db.set_clip_embedding(clip["id"], np.ones(7, np.float32).tobytes())  # wrong width
     assert client.get(f"/api/clips/{clip['id']}/labels").json()["available"] is False
+
+
+def test_backfill_retries_after_a_failed_probe(client, image_source, monkeypatch):
+    src, _ = image_source
+    db._exec("UPDATE sources SET captured_at = NULL WHERE id = ?", (src["id"],))
+
+    def unmounted(path):
+        raise OSError("drive not mounted")
+
+    monkeypatch.setattr(media, "probe", unmounted)
+    media.backfill_capture_dates()
+    # Still NULL, so the next startup probes it again.
+    assert db.get_source(src["id"])["captured_at"] is None
+    monkeypatch.undo()
+    media.backfill_capture_dates()
+    assert db.get_source(src["id"])["captured_at"] == ""  # probed: a PNG has no date

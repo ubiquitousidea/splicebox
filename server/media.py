@@ -195,8 +195,10 @@ def backfill_capture_dates() -> None:
         try:
             captured = probe(abs_path(src["path"])).get("captured_at")
         except Exception as exc:
-            print(f"splicebox: no capture date for source {src['id']}: {exc}")
-            captured = None
+            # Leave it NULL so the next startup retries: the file may be on a
+            # drive that isn't mounted yet. Only a successful probe stores ''.
+            print(f"splicebox: no capture date for source {src['id']} yet: {exc}")
+            continue
         db.set_captured_at(src["id"], captured)
 
 
@@ -362,6 +364,14 @@ def _strip_lock_for(dest: Path) -> threading.Lock:
         return lock
 
 
+def _tile(src: dict, t: float, size: tuple[int, int]) -> Image.Image | None:
+    try:
+        return grab_frame(src, t, size)
+    except MediaError as exc:
+        print(f"splicebox: filmstrip frame at {t:.2f}s of source {src['id']}: {exc}")
+        return None
+
+
 def filmstrip(src: dict, n: int) -> tuple[Path, dict]:
     """A horizontal sprite of `n` evenly spaced frames, plus its geometry.
 
@@ -387,8 +397,11 @@ def filmstrip(src: dict, n: int) -> tuple[Path, dict]:
             im = grab_frame(src, 0.0, (tile_w, tile_h))
             tiles = [im] * n
         else:
-            tiles = list(_tile_pool.map(
-                lambda t: grab_frame(src, t, (tile_w, tile_h)), meta["times"]))
+            tiles = list(_tile_pool.map(lambda t: _tile(src, t, (tile_w, tile_h)), meta["times"]))
+            if not any(tiles):
+                raise MediaError("could not decode any filmstrip frame")
+            # One undecodable seek (a corrupt stretch) gets a black tile, not a failed strip.
+            tiles = [im or Image.new("RGB", (tile_w, tile_h)) for im in tiles]
         for i, im in enumerate(tiles):
             if im.size != (tile_w, tile_h):
                 im = im.resize((tile_w, tile_h))

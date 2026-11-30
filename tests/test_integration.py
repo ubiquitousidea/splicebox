@@ -62,6 +62,30 @@ def test_filmstrip(client, library):
     assert (w, h) == (meta["tile_w"] * 10, meta["tile_h"])
 
 
+
+def test_filmstrip_survives_an_undecodable_frame(library, monkeypatch):
+    from server import db, media
+    loud, _, _ = library
+    src = db.get_source(loud["id"])
+    real = media.grab_frame
+    calls = []
+
+    def flaky(s, t, size=None):
+        calls.append(t)
+        if len(calls) == 2:
+            raise media.MediaError("could not decode frame")
+        return real(s, t, size)
+
+    monkeypatch.setattr(media, "grab_frame", flaky)
+    path, meta = media.filmstrip(src, 7)
+    w, h = Image.open(path).size
+    assert (w, h) == (meta["tile_w"] * 7, meta["tile_h"]) and len(calls) == 7
+
+    monkeypatch.setattr(media, "grab_frame", lambda *a, **k: (_ for _ in ()).throw(media.MediaError("x")))
+    with pytest.raises(media.MediaError):
+        media.filmstrip(src, 9)
+
+
 def test_clip_validation(client, library):
     loud, _, _ = library
     bad = client.post("/api/clips", json={"source_id": loud["id"], "in_t": 3, "out_t": 2})

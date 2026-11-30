@@ -8,6 +8,7 @@ import { tagEditor } from "./tags.js";
 let showView;
 let pollTimer = null;
 let sources = [];
+let staleGrid = false;  // a refresh arrived while a tag box had focus
 
 const SORT_KEY = "splicebox.librarySort";
 let sort = { by: "imported", desc: true, tag: "" };
@@ -43,7 +44,15 @@ export function init(ctx) {
   $("lib-tag").onchange = (e) => { sort.tag = e.target.value; saveSort(); render(); };
   // Tags edited in other views show up on the next show(); edits here update
   // their card in place, so typing several tags never loses the input's focus.
+  // A proxy poll that lands mid-typing waits until focus leaves the tag boxes.
+  $("source-grid").addEventListener("focusout", (e) => {
+    if (!staleGrid || e.relatedTarget?.closest?.("#source-grid .tags")) return;
+    // Let the blur's own tag commit go first.
+    setTimeout(() => { if (staleGrid && !editingTags()) render(); });
+  });
 }
+
+const editingTags = () => !!document.activeElement?.closest?.("#source-grid .tags");
 
 export function show() {
   refresh();
@@ -76,7 +85,9 @@ async function doUpload(files) {
 
 async function refresh() {
   sources = await api.get("/api/sources");
-  render();
+  // Rebuilding the grid would destroy the tag box being typed in.
+  if (editingTags()) staleGrid = true;
+  else render();
   clearTimeout(pollTimer);
   if (sources.some((s) => s.proxy_state === "pending") && state.view === "library") {
     pollTimer = setTimeout(refresh, 2000);
@@ -105,16 +116,20 @@ function sorted(list) {
   return out;
 }
 
+// Returns true when the active filter tag no longer exists and was cleared.
 function renderTagFilter() {
   const sel = $("lib-tag");
   const all = [...new Set(sources.flatMap(effectiveTags))].sort();
-  if (sort.tag && !all.includes(sort.tag)) sort.tag = "";
+  const cleared = !!sort.tag && !all.includes(sort.tag);
+  if (cleared) { sort.tag = ""; saveSort(); }
   sel.replaceChildren(el("option", { value: "" }, "All"),
     ...all.map((t) => el("option", { value: t }, t)));
   sel.value = sort.tag;
+  return cleared;
 }
 
 function render() {
+  staleGrid = false;
   $("lib-sort").value = sort.by;
   $("lib-dir").textContent = sort.desc ? "↓" : "↑";
   $("lib-dir").title = sort.desc ? "Newest / Z–A first (click to reverse)" : "Oldest / A–Z first (click to reverse)";
@@ -165,7 +180,7 @@ function card(s) {
     },
   }, "✕");
 
-  return el("div", {
+  const node = el("div", {
     class: "card",
     onclick: () => { state.sourceId = s.id; showView("clipper"); },
   },
@@ -180,11 +195,21 @@ function card(s) {
         tags: s.tags, inherited: s.clip_tags,
         onSave: async (tags) => {
           const out = await api.put(`/api/sources/${s.id}/tags`, { tags });
-          Object.assign(s, { tags: out.tags, clip_tags: out.clip_tags });
-          renderTagFilter();
-          return out.tags;
+          const fresh = { tags: out.tags, clip_tags: out.clip_tags };
+          // A poll may have replaced `sources` since this card was built.
+          Object.assign(s, fresh);
+          const cur = sources.find((x) => x.id === s.id);
+          if (cur) Object.assign(cur, fresh);
+          // The filtered tag is gone: show everything again. Or the grid was
+          // rebuilt from a poll taken before this save landed.
+          if (renderTagFilter() || !node.isConnected) {
+            if (editingTags()) staleGrid = true;
+            else render();
+          }
+          return { tags: out.tags, inherited: out.clip_tags };
         },
       })),
     del,
   );
+  return node;
 }
