@@ -17,7 +17,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, FiniteFloat
 
-from . import crop, db, embed_job, jobs, labels, media, projection, render, timing
+from . import crop, db, embed_job, jobs, labels, media, motion, projection, render, timing
 
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 IMAGE_CLIP_SECONDS = 4.0
@@ -178,6 +178,28 @@ def filmstrip_image(source_id: int, n: int = 40):
     except media.MediaError as exc:
         raise HTTPException(500, str(exc))
     return FileResponse(path, media_type="image/jpeg")
+
+
+class MotionIn(BaseModel):
+    stride: int = Field(ge=1, le=motion.MAX_STRIDE)
+
+
+def _motion_source(source_id: int) -> dict:
+    s = db.get_source(source_id) or _404("source")
+    if s["kind"] != "video":
+        raise HTTPException(400, "only videos can be analyzed for motion")
+    return s
+
+
+@app.get("/api/sources/{source_id}/motion")
+def get_motion(source_id: int, stride: int = Query(ge=1, le=motion.MAX_STRIDE)):
+    """Cached motion values for this stride, or the state of the job computing them."""
+    return motion.status(_motion_source(source_id), stride)
+
+
+@app.post("/api/sources/{source_id}/motion")
+def start_motion(source_id: int, body: MotionIn):
+    return motion.start(_motion_source(source_id), body.stride)
 
 
 # ---------- clips ----------

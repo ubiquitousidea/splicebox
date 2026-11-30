@@ -114,6 +114,16 @@ CREATE TABLE IF NOT EXISTS exports (
   error TEXT,
   created_at TEXT NOT NULL
 );
+-- Motion analysis of a video source (see motion.py), one row per sampling stride.
+CREATE TABLE IF NOT EXISTS motion (
+  source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+  stride INTEGER NOT NULL,     -- a sample every `stride` frames
+  version INTEGER NOT NULL,    -- motion._VERSION that computed it
+  fps REAL NOT NULL,           -- sample k sits at k * stride / fps seconds
+  vals BLOB NOT NULL,          -- float32 per sample, 0..1
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (source_id, stride)
+);
 """
 
 
@@ -559,4 +569,21 @@ def get_export(export_id: int) -> dict | None:
 def list_exports(timeline_id: int) -> list[dict]:
     return _all(
         "SELECT * FROM exports WHERE timeline_id = ? ORDER BY id DESC", (timeline_id,)
+    )
+
+
+# ---------- motion (see motion.py) ----------
+
+def get_motion(source_id: int, stride: int, version: int) -> dict | None:
+    return _one(
+        "SELECT * FROM motion WHERE source_id = ? AND stride = ? AND version = ?",
+        (source_id, stride, version),
+    )
+
+
+def set_motion(source_id: int, stride: int, version: int, fps: float, vals: bytes) -> None:
+    _exec(
+        "INSERT OR REPLACE INTO motion (source_id, stride, version, fps, vals, created_at)"
+        " VALUES (?,?,?,?,?,?)",
+        (source_id, stride, version, fps, vals, now()),
     )

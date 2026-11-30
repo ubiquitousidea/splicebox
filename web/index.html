@@ -74,8 +74,29 @@
         <div id="filmstrip" tabindex="0">
           <div id="filmstrip-img"></div>
           <div id="filmstrip-range"></div>
+          <div id="filmstrip-motion"></div>
           <div id="filmstrip-clips"></div>
           <div id="filmstrip-head"></div>
+        </div>
+        <div id="motion-panel" hidden>
+          <div id="motion-graph-wrap" hidden
+               title="Click or drag to seek; drag the dashed line to set the threshold">
+            <canvas id="motion-graph"></canvas>
+            <div id="motion-head"></div>
+          </div>
+          <div class="row motion-row">
+            <label>Motion every <input id="motion-stride" type="number" min="1" max="30" step="1" value="5"> frames</label>
+            <span id="motion-rate" class="hint mono"></span>
+            <button id="motion-run">Analyze motion</button>
+            <span id="motion-status" class="hint"></span>
+          </div>
+          <div id="motion-extract-row" class="row motion-row" hidden>
+            <canvas id="motion-hist" title="Distribution of motion values; click or drag to set the threshold"></canvas>
+            <span id="motion-readout" class="mono hint"></span>
+            <label>Merge gaps &lt; <input id="motion-gap" type="number" min="0" step="0.1" value="0.5"> s</label>
+            <label>Min clip <input id="motion-min" type="number" min="0" step="0.1" value="0.5"> s</label>
+            <button id="motion-extract" class="primary">Extract</button>
+          </div>
         </div>
       </div>
       <aside class="clipper-side">

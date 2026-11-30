@@ -54,6 +54,18 @@ Clips are stored as references (source, in, out), not as new video files.
 Double-click a clip's name to rename it. `+TL` adds it to the active timeline.
 Each clip row has its own tag box.
 
+**Motion.** Under the filmstrip, pick how often to sample (every 1 to 30
+frames) and press **Analyze motion**. At each sample, splicebox measures how
+much the frame changed from the frame just before it. That is the mean absolute
+difference of a small grayscale copy, from 0 to 1, so the values stay on one
+scale whatever rate you pick. The curve appears under the filmstrip, with a
+histogram of the values next to the controls. The threshold starts at an
+automatic still/moving split. Drag it on the histogram, or drag the dashed line
+on the curve. Blue bands show the stretches above the threshold. **Merge gaps
+<** joins stretches that are close together, and **Min clip** drops short
+spikes. **Extract N clips** turns each band into a clip. Results are cached per
+source and rate, so reopening a source shows its curve right away.
+
 **Clip map.** Each clip is embedded with CLIP by averaging the vectors of 8
 frames sampled across it. Then t-SNE (or PCA) places the whole library in 3D.
 Drag to orbit, scroll to zoom, click to preview, and double-click to add a clip
@@ -92,6 +104,7 @@ server/
   crop.py        crop keyframe interpolation
   render.py      export: Python-composited video + ffmpeg audio graph
   jobs.py        export jobs
+  motion.py      per-frame motion analysis jobs (cached in SQLite)
 web/             vanilla JS modules; three.js from a CDN for the map
   tags.js        the tag chip editor shared by library, clipper and map
   timing.js, crop.js mirror timing.py / crop.py (tests check crop against a shared fixture)
