@@ -40,6 +40,9 @@ let reasons = [];       // rejection reasons; index i is number key i + 1
 let embedPending = 0;   // the status line belongs to the embed poll while > 0
 let busy = false;       // a review request is in flight; drop keys until it lands
 
+// Side panel width as a fraction of the view, set by dragging #map-divider.
+const SPLIT_KEY = "splicebox.mapSplit";
+
 export function init() {
   const wrap = $("map-canvas-wrap");
   renderer = new THREE.WebGLRenderer({ antialias: true });
@@ -64,6 +67,7 @@ export function init() {
   raycaster = new THREE.Raycaster();
 
   new ResizeObserver(resize).observe(wrap);
+  initDivider();
 
   const canvas = renderer.domElement;
   let down = null;
@@ -144,6 +148,46 @@ export function onKey(e) {
     e.preventDefault();
     run(() => rejectWith(Number(e.key) - 1));
   }
+}
+
+// The canvas follows through the ResizeObserver on its wrap. CSS min/max-width
+// keep both sides usable whatever fraction is stored.
+function initDivider() {
+  const view = $("view-map");
+  const side = view.querySelector(".map-side");
+  const bar = $("map-divider");
+  let frac = 0.5;
+  try {
+    const saved = Number(localStorage.getItem(SPLIT_KEY));
+    if (saved > 0 && saved < 1) frac = saved;
+  } catch {}
+  const apply = () => { side.style.width = `${(frac * 100).toFixed(2)}%`; };
+  const save = () => { try { localStorage.setItem(SPLIT_KEY, String(frac)); } catch {} };
+  apply();
+
+  bar.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    bar.setPointerCapture(e.pointerId);
+    bar.classList.add("dragging");
+    document.body.classList.add("col-resizing");
+  });
+  bar.addEventListener("pointermove", (e) => {
+    if (!bar.hasPointerCapture(e.pointerId)) return;
+    const r = view.getBoundingClientRect();
+    frac = Math.min(0.9, Math.max(0.1, (r.right - e.clientX) / r.width));
+    apply();
+  });
+  const end = (e) => {
+    if (!bar.hasPointerCapture(e.pointerId)) return;
+    bar.releasePointerCapture(e.pointerId);
+    bar.classList.remove("dragging");
+    document.body.classList.remove("col-resizing");
+    save();
+  };
+  bar.addEventListener("pointerup", end);
+  bar.addEventListener("pointercancel", end);
+  bar.addEventListener("dblclick", () => { frac = 0.5; apply(); save(); });
 }
 
 export function show() {

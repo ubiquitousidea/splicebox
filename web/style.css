@@ -173,6 +173,15 @@ main { flex: 1; min-height: 0; position: relative; }
 .seg button:last-child { border-radius: 0 var(--radius) var(--radius) 0; }
 .seg button.active { background: var(--accent); color: #1a1206; border-color: var(--accent); }
 #map-selected video { width: 100%; border-radius: 6px; background: #000; }
+#map-selected video, #map-selected img { max-height: 70vh; object-fit: contain; display: block; }
+/* Draggable split between the map and its side panel (width set from map3d.js). */
+#map-divider {
+  flex: none; width: 6px; cursor: col-resize; background: var(--panel);
+  border-left: 1px solid var(--line); touch-action: none;
+}
+#map-divider:hover, #map-divider.dragging { background: var(--accent); border-color: var(--accent); }
+#view-map .map-side { width: 50%; min-width: 240px; max-width: calc(100% - 240px); border-left: 0; }
+body.col-resizing { cursor: col-resize; user-select: none; }
 #map-selected .name { font-weight: 600; margin: 6px 0 2px; }
 #map-selected.empty { padding: 12px; }
 #map-selected .tags { margin-top: 8px; }
