@@ -4,6 +4,9 @@
 // Review: → steps to the nearest unreviewed clip (marking the one it leaves as
 // kept), ← walks back through the reviewed clips in the order they were first
 // reviewed, `x` rejects / un-rejects and 1–9 reject with a named reason.
+//
+// Preview: space plays / pauses the selected clip, `,` / `.` step one frame
+// and ⇧, / ⇧. one second. Playback loops the clip's in→out range.
 
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
@@ -42,6 +45,10 @@ let busy = false;       // a review request is in flight; drop keys until it lan
 
 // Side panel width as a fraction of the view, set by dragging #map-divider.
 const SPLIT_KEY = "splicebox.mapSplit";
+
+// The selected clip's preview: { video, p, head, time }, or null for an image
+// or no selection.
+let cur = null;
 
 export function init() {
   const wrap = $("map-canvas-wrap");
@@ -135,7 +142,16 @@ export function init() {
 }
 
 export function onKey(e) {
-  if (e.key === "ArrowRight") {
+  // e.code, because Shift turns `,` / `.` into `<` / `>` in e.key.
+  if (e.key === " " || e.code === "Comma" || e.code === "Period") {
+    e.preventDefault();
+    if (!cur) return;
+    if (e.key === " ") togglePlay();
+    else {
+      const d = e.shiftKey ? 1 : frameLen();
+      step(e.code === "Comma" ? -d : d);
+    }
+  } else if (e.key === "ArrowRight") {
     e.preventDefault();
     run(goForward);
   } else if (e.key === "ArrowLeft") {
@@ -199,6 +215,7 @@ export function show() {
     if (!running) return;
     controls.update();
     renderer.render(scene, camera);
+    updateTransport();
     raf = requestAnimationFrame(loop);
   };
   loop();
@@ -459,6 +476,7 @@ function renderReasons() {
 function clearSelected() {
   const panel = $("map-selected");
   panel.querySelector("video")?.pause();
+  cur = null;
   panel.classList.add("empty");
   panel.textContent = "No clip selected.";
   renderReasons();
@@ -509,22 +527,17 @@ function select(s, retarget = true) {
 function showSelected(p) {
   const panel = $("map-selected");
   panel.classList.remove("empty");
-  let media;
+  panel.querySelector("video")?.pause();
+  let media, transport = null;
   if (p.kind === "image") {
+    cur = null;
     media = el("img", { src: `/api/sources/${p.source_id}/media`, style: { width: "100%", borderRadius: "6px" } });
   } else {
-    // Loop just the clip's range.
-    media = el("video", { src: `/api/sources/${p.source_id}/media#t=${p.in_t},${p.out_t}`, muted: true, autoplay: true, playsinline: true });
-    media.muted = true;
-    media.addEventListener("timeupdate", () => {
-      if (media.currentTime >= p.out_t - 0.03 || media.currentTime < p.in_t - 0.5) {
-        media.currentTime = p.in_t;
-        media.play().catch(() => {});
-      }
-    });
+    [media, transport] = buildPlayer(p);
   }
   panel.replaceChildren(
     media,
+    ...(transport ? [transport] : []),
     el("div", { class: "name" }, p.name),
     el("div", { class: "review-state" }),
     el("div", { class: "hint mono" }, p.kind === "image" ? `still · ${p.duration.toFixed(1)} s`
@@ -555,6 +568,75 @@ function showSelected(p) {
   );
   renderReviewState(p);
   renderLabels(p);
+}
+
+// ---------- preview transport ----------
+
+// The video plus its transport row (play button, scrub bar over in→out, time).
+// Looping happens in updateTransport, on the render loop.
+function buildPlayer(p) {
+  const video = el("video", { src: `/api/sources/${p.source_id}/media#t=${p.in_t},${p.out_t}`, muted: true, autoplay: true, playsinline: true });
+  video.muted = true;
+  const play = el("button", { class: "map-play", title: "Play / pause (space)" }, "▶");
+  play.onclick = () => { play.blur(); togglePlay(); };
+  video.addEventListener("play", () => (play.textContent = "❚❚"));
+  video.addEventListener("pause", () => (play.textContent = "▶"));
+  video.addEventListener("click", togglePlay);
+
+  const head = el("div", { class: "head" });
+  const scrub = el("div", { class: "map-scrub", title: "Drag to scrub" }, head);
+  const seek = (e) => {
+    const r = scrub.getBoundingClientRect();
+    if (!r.width) return;
+    const f = Math.min(Math.max((e.clientX - r.left) / r.width, 0), 1);
+    video.currentTime = clampToClip(p, p.in_t + f * (p.out_t - p.in_t));
+  };
+  scrub.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    scrub.setPointerCapture(e.pointerId);
+    video.pause();
+    seek(e);
+  });
+  scrub.addEventListener("pointermove", (e) => scrub.hasPointerCapture(e.pointerId) && seek(e));
+
+  const time = el("span", { class: "mono map-time" });
+  cur = { video, p, head, time };
+  updateTransport();
+  return [video, el("div", { class: "transport map-transport" }, play, scrub, time)];
+}
+
+function frameLen() {
+  return 1 / (cur?.p.fps || 30);
+}
+
+// Inside the clip, and before its last frame so a step never lands past out.
+function clampToClip(p, t) {
+  return Math.min(Math.max(t, p.in_t), Math.max(p.in_t, p.out_t - 1 / (p.fps || 30)));
+}
+
+function togglePlay() {
+  if (!cur) return;
+  const v = cur.video;
+  if (v.paused) v.play().catch(() => {}); else v.pause();
+}
+
+function step(dt) {
+  const v = cur.video;
+  v.pause();
+  v.currentTime = clampToClip(cur.p, v.currentTime + dt);
+}
+
+// Called every animation frame while the map is showing.
+function updateTransport() {
+  if (!cur) return;
+  const { video: v, p, head, time } = cur;
+  if (!v.paused && (v.currentTime >= p.out_t - frameLen() / 2 || v.currentTime < p.in_t - 0.5)) {
+    v.currentTime = p.in_t;
+  }
+  const dur = p.out_t - p.in_t;
+  const rel = Math.min(Math.max(v.currentTime - p.in_t, 0), dur);
+  head.style.left = `${dur > 0 ? (rel / dur) * 100 : 0}%`;
+  time.textContent = `${fmtTime(rel)} / ${fmtTime(dur)}`;
 }
 
 // `quiet` re-checks a pending clip without flashing the loading line.

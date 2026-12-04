@@ -182,6 +182,15 @@ main { flex: 1; min-height: 0; position: relative; }
 #map-divider:hover, #map-divider.dragging { background: var(--accent); border-color: var(--accent); }
 #view-map .map-side { width: 50%; min-width: 240px; max-width: calc(100% - 240px); border-left: 0; }
 body.col-resizing { cursor: col-resize; user-select: none; }
+#map-selected .map-transport { margin-top: 6px; gap: 8px; flex-wrap: nowrap; }
+.map-scrub {
+  flex: 1; position: relative; height: 14px; background: var(--panel-2);
+  border-radius: 4px; cursor: col-resize; touch-action: none; overflow: hidden;
+}
+.map-scrub .head {
+  position: absolute; top: 0; bottom: 0; width: 2px; margin-left: -1px;
+  background: #fff; pointer-events: none;
+}
 #map-selected .name { font-weight: 600; margin: 6px 0 2px; }
 #map-selected.empty { padding: 12px; }
 #map-selected .tags { margin-top: 8px; }

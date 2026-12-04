@@ -69,7 +69,9 @@ source and rate, so reopening a source shows its curve right away.
 **Clip map.** Each clip is embedded with CLIP by averaging the vectors of 8
 frames sampled across it. Then t-SNE (or PCA) places the whole library in 3D.
 Drag to orbit, scroll to zoom, click to preview, and double-click to add a clip
-to the timeline. You can tag the selected clip from its panel. Tick **Nearest
+to the timeline. The selected clip loops in its panel: `space` plays and
+pauses, `,` / `.` step one frame, `⇧,` / `⇧.` step one second, and the bar
+under the video scrubs through the clip. You can tag the selected clip from its panel. Tick **Nearest
 text** to list the n stock phrases closest to its CLIP vector, from a
 ~850-phrase vocabulary of scenes and subjects (`server/label_vectors.npz`, built
 in `picky`). There is always a nearest phrase, so read the scores against each
