@@ -122,6 +122,17 @@
           <label><input type="checkbox" id="map-labels-on"> Nearest text</label>
           <label>n <input type="number" id="map-labels-n" min="1" max="20" value="5"></label>
         </div>
+        <div id="map-review">
+          <h3>Review</h3>
+          <div class="row">
+            <label><input type="checkbox" id="map-show-rejected"> Show rejected clips</label>
+            <button id="map-review-reset" title="Make kept clips unreviewed again (rejections stay)">Reset reviewed</button>
+          </div>
+          <div id="map-review-progress" class="hint mono"></div>
+          <div id="map-reasons"></div>
+          <p class="keys"><kbd>→</kbd> next nearby unreviewed · <kbd>←</kbd> back ·
+            <kbd>x</kbd> reject / un-reject · <kbd>1</kbd>–<kbd>9</kbd> reject with reason</p>
+        </div>
         <div id="map-selected" class="empty">No clip selected.</div>
       </aside>
     </section>

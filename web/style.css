@@ -269,3 +269,24 @@ main { flex: 1; min-height: 0; position: relative; }
 }
 #toast.show { transform: translateX(-50%); }
 #toast.error { border-color: var(--danger); color: #ffb4ad; }
+
+/* map review */
+#map-review { border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); padding: 10px 0; }
+#map-review label { display: flex; gap: 6px; align-items: center; color: var(--muted); }
+#map-review .row button { margin-left: auto; padding: 2px 8px; font-size: 12px; }
+#map-review-progress { margin: 6px 0; }
+#map-reasons { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+.reason {
+  display: inline-flex; align-items: center; gap: 4px; font-size: 12px; padding: 1px 4px 1px 2px;
+  border: 1px solid var(--line); border-radius: 10px; background: var(--panel-2); cursor: pointer;
+}
+.reason:hover { border-color: var(--danger); }
+.reason.active { border-color: var(--danger); color: var(--danger); }
+.reason kbd { padding: 0 4px; }
+.reason .x { color: var(--muted); padding: 0 2px; }
+.reason .x:hover { color: var(--text); }
+.reason-input { width: 96px; padding: 1px 6px; font-size: 12px; border-radius: 10px; }
+#map-review .keys { margin: 8px 0 0; line-height: 1.8; }
+#map-selected .review-state { font-size: 12px; margin-bottom: 2px; }
+#map-selected .review-state.rejected { color: var(--danger); font-weight: 600; }
+#map-selected .review-state.kept { color: var(--in); }

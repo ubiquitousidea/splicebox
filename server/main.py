@@ -9,6 +9,7 @@ import threading
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Literal
 
 import numpy as np
 from fastapi import FastAPI, HTTPException, Query, Request, UploadFile
@@ -300,6 +301,40 @@ def put_clip_tags(clip_id: int, body: TagsIn):
     db.get_clip(clip_id) or _404("clip")
     db.set_clip_tags(clip_id, body.tags)
     return _clip_out(db.get_clip(clip_id))
+
+
+class ReviewIn(BaseModel):
+    review: Literal["kept", "rejected"] | None
+    reason: str | None = Field(None, max_length=db.MAX_TAG_LEN)
+
+
+@app.put("/api/clips/{clip_id}/review")
+def put_clip_review(clip_id: int, body: ReviewIn):
+    """Clip-map review state: unreviewed (null), kept, or rejected with an optional reason."""
+    db.get_clip(clip_id) or _404("clip")
+    reason = (db.normalize_tags([body.reason]) or [None])[0] if body.reason else None
+    db.set_clip_review(clip_id, body.review, reason)
+    return _clip_out(db.get_clip(clip_id))
+
+
+@app.post("/api/clips/review/reset")
+def reset_review():
+    """Make every kept clip unreviewed again. Rejections stay."""
+    return {"ok": True, "cleared": db.reset_kept()}
+
+
+class ReasonsIn(BaseModel):
+    reasons: list[str] = Field(max_length=db.MAX_REJECT_REASONS)
+
+
+@app.get("/api/reject-reasons")
+def get_reject_reasons():
+    return db.list_reject_reasons()
+
+
+@app.put("/api/reject-reasons")
+def put_reject_reasons(body: ReasonsIn):
+    return db.set_reject_reasons(body.reasons)
 
 
 @app.get("/api/clips/{clip_id}/labels")

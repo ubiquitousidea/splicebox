@@ -75,6 +75,18 @@ text** to list the n stock phrases closest to its CLIP vector, from a
 in `picky`). There is always a nearest phrase, so read the scores against each
 other.
 
+**Reviewing clips in the map.** Click a clip, then press `→` to jump to the
+nearest clip you haven't reviewed yet (in the map's 3D layout). The clip you
+leave is marked kept. Press `x` to reject the current clip, or `1`–`9` to
+reject it with one of the numbered reasons listed under **Review** (out of
+focus, motion blur and exposure problem to start with). Add your own with
+**+ reason**, or click a reason to apply it. Press `x` on a rejected clip to
+keep it after all. `←` steps back through the clips you've reviewed, in the
+order you reviewed them, and `→` steps forward again. Untick **Show rejected
+clips** to hide rejected clips from the map without moving anything else.
+**Reset reviewed** makes kept clips unreviewed again; rejections stay. Review
+state is saved, so you can pick up where you left off.
+
 **Timeline.** Each timeline has its own aspect ratio, height and frame rate.
 - Drag nodes to reorder them.
 - Click a `cut` pill to add a cross-fade. Drag it to change the length, and
