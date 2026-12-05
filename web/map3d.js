@@ -1,9 +1,10 @@
-// Clip map: every clip as a thumbnail sprite at its 3D t-SNE (or PCA) position
-// in CLIP-embedding space, so clips that look alike sit together.
+// Filter clips: every clip as a thumbnail sprite at its 3D t-SNE (or PCA)
+// position in CLIP-embedding space, so clips that look alike sit together.
 //
 // Review: → steps to the nearest unreviewed clip (marking the one it leaves as
 // kept), ← walks back through the reviewed clips in the order they were first
 // reviewed, `x` rejects / un-rejects and 1–9 reject with a named reason.
+// `s` splits the selected clip at the playhead, so half of it can be rejected.
 //
 // Preview: space plays / pauses the selected clip, `,` / `.` step one frame
 // and ⇧, / ⇧. one second. Playback loops the clip's in→out range.
@@ -160,6 +161,9 @@ export function onKey(e) {
   } else if (e.key === "x" || e.key === "X") {
     e.preventDefault();
     run(toggleReject);
+  } else if (e.key === "s" || e.key === "S") {
+    e.preventDefault();
+    run(splitSelected);
   } else if (/^[1-9]$/.test(e.key) && Number(e.key) <= reasons.length) {
     e.preventDefault();
     run(() => rejectWith(Number(e.key) - 1));
@@ -307,12 +311,17 @@ function texture(url) {
   if (!textures.has(url)) {
     const tex = loader.load(url, (t) => {
       // Size each sprite to its own thumbnail's aspect once it's known.
-      for (const s of sprites) if (s.material.map === t) fitSprite(s);
+      for (const s of sprites) if (s.material.map === t) emphasize(s);
     });
     tex.colorSpace = THREE.SRGBColorSpace;
     textures.set(url, tex);
   }
   return textures.get(url);
+}
+
+// The thumb URL stays the same when a split changes the clip's range.
+function thumbTexture(p) {
+  return texture(`${p.thumb_url}?v=${p.in_t}-${p.out_t}`);
 }
 
 function fitSprite(s, k = 1) {
@@ -325,16 +334,7 @@ function fitSprite(s, k = 1) {
 
 function build(points) {
   for (const s of sprites) { group.remove(s); s.material.dispose(); }
-  sprites = points.map((p) => {
-    const mat = new THREE.SpriteMaterial({ map: texture(p.thumb_url) });
-    const s = new THREE.Sprite(mat);
-    s.position.set(p.x * SCALE, p.y * SCALE, p.z * SCALE);
-    s.userData.point = p;
-    fitSprite(s);
-    applyReviewLook(s);
-    group.add(s);
-    return s;
-  });
+  sprites = points.map((p) => addSprite(p, new THREE.Vector3(p.x * SCALE, p.y * SCALE, p.z * SCALE)));
   hovered = null;
   if (selected) {
     const again = sprites.find((s) => s.userData.point.id === selected.userData.point.id);
@@ -342,6 +342,16 @@ function build(points) {
     if (again) select(again, false);
     else clearSelected();
   }
+}
+
+function addSprite(p, pos) {
+  const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: thumbTexture(p) }));
+  s.position.copy(pos);
+  s.userData.point = p;
+  fitSprite(s);
+  applyReviewLook(s);
+  group.add(s);
+  return s;
 }
 
 // ---------- review ----------
@@ -411,6 +421,31 @@ async function toggleReject() {
 async function rejectWith(i) {
   const s = needSelected();
   if (s && reasons[i]) await setReview(s, "rejected", reasons[i]);
+}
+
+// The selected clip keeps [in, playhead] and a new clip gets [playhead, out];
+// both come back unreviewed. Neither half has a vector yet, so a reload would
+// drop both from the map: instead the first half keeps the sprite and the
+// second gets one right beside it, where → finds it next. The real layout
+// arrives with the next load(). Not emitted as "clips", like setReview.
+async function splitSelected() {
+  const s = needSelected();
+  if (!s) return;
+  if (!cur || cur.p.id !== s.userData.point.id) { toast("Only video clips can be split"); return; }
+  const p = s.userData.point;
+  cur.video.pause();
+  const t = cur.video.currentTime;
+  const { first, second } = await api.post(`/api/clips/${p.id}/split`, { t });
+  s.userData.point = { ...p, ...first, x: p.x, y: p.y, z: p.z };
+  s.material.map = thumbTexture(s.userData.point);
+  s.material.needsUpdate = true;
+  applyReviewLook(s);
+  const pos = s.position.clone().add(new THREE.Vector3(0.4, -0.3, 0));
+  sprites.push(addSprite({ ...second, x: p.x, y: p.y, z: p.z }, pos));
+  select(s, false);
+  renderProgress();
+  renderCount();
+  toast(`Split into ${fmtTime(first.in_t)}–${fmtTime(first.out_t)} and ${fmtTime(second.in_t)}–${fmtTime(second.out_t)}`);
 }
 
 // Not emitted as "clips": that would reload the map in the middle of a review.
@@ -555,7 +590,11 @@ function showSelected(p) {
           state.sourceId = p.source_id;
           document.querySelector('#tabs button[data-view="clipper"]').click();
         },
-      }, "Open source")),
+      }, "Open source"),
+      ...(p.kind === "image" ? [] : [el("button", {
+        title: "Split this clip in two at the playhead (s)",
+        onclick: () => run(splitSelected),
+      }, "Split at playhead")])),
     tagEditor({
       tags: p.tags ?? [],
       onSave: async (tags) => {

@@ -209,7 +209,7 @@ function render() {
 
   if (!tl.items.length) {
     track.replaceChildren(el("div", { class: "empty" },
-      "Empty timeline. Add clips from the Clipper (+TL) or the Clip map (double-click)."));
+      "Empty timeline. Add clips from the Clipper (+TL) or Filter clips (double-click)."));
   } else {
     const nodes = [];
     let lane = 0;
