@@ -84,8 +84,9 @@ reject it with one of the numbered reasons listed under **Review** (out of
 focus, motion blur and exposure problem to start with). Add your own with
 **+ reason**, or click a reason to apply it. Press `x` on a rejected clip to
 keep it after all. `←` steps back through the clips you've reviewed, in the
-order you reviewed them, and `→` steps forward again. Untick **Show rejected
-clips** to hide rejected clips from the map without moving anything else.
+order you reviewed them, and `→` steps forward again. Under **Filter**, untick
+**rejected** (or kept, or unreviewed) to hide those clips from the map without
+moving anything else.
 If only part of a clip is worth keeping, move the playhead to where it
 changes and press `s` (or click **Split at playhead**). The clip keeps the
 part before the playhead, and a new clip with the same tags gets the rest,
@@ -94,6 +95,14 @@ don't want. The halves move to their own places in the layout once they've
 been embedded and the map reloads.
 **Reset reviewed** makes kept clips unreviewed again; rejections stay. Review
 state is saved, so you can pick up where you left off.
+
+**Filtering clips.** The **Filter** section narrows the map to clips whose
+length in frames and source file size (MB) fall within the min and max you
+give (leave either empty for no limit), clips with a given tag, and clips in
+the review states you tick. Hidden clips stay where they are in the layout,
+and `→` / `←` skip them. Stills have no frame count, so the length filter lets
+them through. **Clear** shows everything again. The filter is remembered
+between visits.
 
 **Timeline.** Each timeline has its own aspect ratio, height and frame rate.
 - Drag nodes to reorder them.

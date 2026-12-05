@@ -1,4 +1,4 @@
-"""Clip-map review: kept / rejected state per clip, and the list of rejection reasons."""
+"""Filter clips review: kept / rejected state per clip, rejection reasons, splitting, and what the filter reads."""
 
 import pytest
 from PIL import Image
@@ -124,3 +124,18 @@ def test_split_clip(client, image_clip, tmp_path):
 
     assert client.post(f"/api/clips/{image_clip['id']}/split", json={"t": 1.0}).status_code == 400
     assert client.post("/api/clips/999999/split", json={"t": 1.0}).status_code == 404
+
+
+def test_clips_carry_source_file_size(client, image_clip):
+    from server import media
+
+    src = db.get_source(image_clip["source_id"])
+    size = media.abs_path(src["path"]).stat().st_size
+    assert src["file_size"] == size > 0
+    assert image_clip["source_size"] == size
+
+    # Sources imported before sizes were stored get them at startup.
+    db._exec("UPDATE sources SET file_size = NULL WHERE id = ?", (src["id"],))
+    assert client.get(f"/api/clips?source_id={src['id']}").json()[0]["source_size"] is None
+    media.backfill_file_sizes()
+    assert client.get(f"/api/clips?source_id={src['id']}").json()[0]["source_size"] == size

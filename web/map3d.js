@@ -6,6 +6,9 @@
 // reviewed, `x` rejects / un-rejects and 1–9 reject with a named reason.
 // `s` splits the selected clip at the playhead, so half of it can be rejected.
 //
+// Filter: length in frames, source file size, tag and review state. Clips that
+// fail it are hidden, and → / ← skip them.
+//
 // Preview: space plays / pauses the selected clip, `,` / `.` step one frame
 // and ⇧, / ⇧. one second. Playback loops the clip's in→out range.
 
@@ -37,12 +40,27 @@ try { labelOpts = { ...labelOpts, ...JSON.parse(localStorage.getItem(LABELS_KEY)
 let labelSeq = 0;
 
 // Review state lives on each point (review, reject_reason, reviewed_at).
-const REVIEW_KEY = "splicebox.mapShowRejected";
-let showRejected = true;
-try { showRejected = localStorage.getItem(REVIEW_KEY) !== "0"; } catch {}
 let reasons = [];       // rejection reasons; index i is number key i + 1
 let embedPending = 0;   // the status line belongs to the embed poll while > 0
 let busy = false;       // a review request is in flight; drop keys until it lands
+
+// Filter: clips that fail it are hidden, and → skips them. Empty bounds are off.
+// A clip with no frame rate (a still) or no known source size passes that test.
+const FILTER_KEY = "splicebox.mapFilter";
+const NO_FILTER = {
+  minFrames: "", maxFrames: "", minMB: "", maxMB: "", tag: "",
+  unreviewed: true, kept: true, rejected: true,
+};
+let filter = { ...NO_FILTER };
+try {
+  filter = { ...filter, ...JSON.parse(localStorage.getItem(FILTER_KEY) || "{}") };
+  // Before the filter existed, hiding rejected clips was its own setting.
+  if (localStorage.getItem("splicebox.mapShowRejected") === "0" && !localStorage.getItem(FILTER_KEY)) {
+    filter.rejected = false;
+  }
+} catch {}
+const FILTER_INPUTS = { minFrames: "map-f-min-frames", maxFrames: "map-f-max-frames", minMB: "map-f-min-mb", maxMB: "map-f-max-mb" };
+const FILTER_BOXES = { unreviewed: "map-f-unreviewed", kept: "map-f-kept", rejected: "map-f-rejected" };
 
 // Side panel width as a fraction of the view, set by dragging #map-divider.
 const SPLIT_KEY = "splicebox.mapSplit";
@@ -119,16 +137,8 @@ export function init() {
   labelsBox.addEventListener("change", () => { labelsBox.blur(); changed(); });
   num.addEventListener("change", changed);
 
-  // A focused checkbox counts as typing (isTyping), which would swallow the review keys.
-  const rejBox = $("map-show-rejected");
-  rejBox.checked = showRejected;
-  rejBox.addEventListener("change", () => {
-    rejBox.blur();
-    showRejected = rejBox.checked;
-    try { localStorage.setItem(REVIEW_KEY, showRejected ? "1" : "0"); } catch {}
-    for (const s of sprites) applyReviewLook(s);
-    renderCount();
-  });
+  initFilter();
+  on("tags", () => { renderTagOptions(); applyFilter(); });
   $("map-review-reset").onclick = async () => {
     const out = await api.post("/api/clips/review/reset");
     for (const s of sprites) {
@@ -168,6 +178,77 @@ export function onKey(e) {
     e.preventDefault();
     run(() => rejectWith(Number(e.key) - 1));
   }
+}
+
+// A focused input, select or checkbox counts as typing (isTyping), which would
+// swallow the review keys, so each control lets go of focus once it's used.
+function initFilter() {
+  for (const [k, id] of Object.entries(FILTER_INPUTS)) {
+    const input = $(id);
+    input.value = filter[k];
+    input.addEventListener("input", () => { filter[k] = input.value.trim(); applyFilter(); });
+    input.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === "Escape") input.blur(); });
+  }
+  for (const [k, id] of Object.entries(FILTER_BOXES)) {
+    const box = $(id);
+    box.checked = filter[k];
+    box.addEventListener("change", () => { box.blur(); filter[k] = box.checked; applyFilter(); });
+  }
+  const tag = $("map-f-tag");
+  tag.addEventListener("change", () => { tag.blur(); filter.tag = tag.value; applyFilter(); });
+  $("map-filter-clear").onclick = () => {
+    filter = { ...NO_FILTER };
+    for (const [k, id] of Object.entries(FILTER_INPUTS)) $(id).value = "";
+    for (const id of Object.values(FILTER_BOXES)) $(id).checked = true;
+    tag.value = "";
+    applyFilter();
+  };
+  renderTagOptions();
+}
+
+function bound(v) {
+  const n = v === "" ? NaN : Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+
+function isFiltering() {
+  return Object.keys(FILTER_INPUTS).some((k) => bound(filter[k]) != null)
+    || Object.keys(FILTER_BOXES).some((k) => !filter[k]) || !!filter.tag;
+}
+
+const clipFrames = (p) => (p.fps > 0 ? Math.round(p.duration * p.fps) : null);
+
+function passes(p) {
+  if (!filter[p.review ?? "unreviewed"]) return false;
+  if (filter.tag && !(p.tags ?? []).includes(filter.tag)) return false;
+  const frames = clipFrames(p);
+  if (frames != null) {
+    const lo = bound(filter.minFrames), hi = bound(filter.maxFrames);
+    if ((lo != null && frames < lo) || (hi != null && frames > hi)) return false;
+  }
+  if (p.source_size != null) {
+    const mb = p.source_size / 1e6;
+    const lo = bound(filter.minMB), hi = bound(filter.maxMB);
+    if ((lo != null && mb < lo) || (hi != null && mb > hi)) return false;
+  }
+  return true;
+}
+
+function applyFilter() {
+  try { localStorage.setItem(FILTER_KEY, JSON.stringify(filter)); } catch {}
+  $("map-filter-clear").disabled = !isFiltering();
+  for (const s of sprites) applyReviewLook(s);
+  renderCount();
+}
+
+// Tags on the clips in the map, plus the chosen one so it never vanishes from the list.
+function renderTagOptions() {
+  const names = new Set(sprites.flatMap((s) => s.userData.point.tags ?? []));
+  if (filter.tag) names.add(filter.tag);
+  $("map-f-tag").replaceChildren(
+    el("option", { value: "" }, "All"),
+    ...[...names].sort().map((t) => el("option", { value: t, selected: t === filter.tag }, t)),
+  );
 }
 
 // The canvas follows through the ResizeObserver on its wrap. CSS min/max-width
@@ -266,6 +347,8 @@ async function load() {
     }
   }
   renderProgress();
+  renderTagOptions();
+  $("map-filter-clear").disabled = !isFiltering();
   const status = $("map-status");
   if (!data.points.length && !data.pending) {
     status.textContent = "No clips yet. Cut some in the Clipper.";
@@ -280,8 +363,7 @@ function renderCount() {
   if (embedPending || !sprites.length) return;
   const shown = sprites.filter((s) => s.visible).length;
   const hidden = sprites.length - shown;
-  $("map-status").textContent = `${shown} clip${shown === 1 ? "" : "s"}`
-    + (hidden ? ` (${hidden} rejected hidden)` : "")
+  $("map-status").textContent = (hidden ? `${shown} of ${sprites.length} clips shown` : `${shown} clip${shown === 1 ? "" : "s"}`)
     + ` · ${method === "tsne" ? "t-SNE" : "PCA"} of CLIP embeddings`;
 }
 
@@ -360,7 +442,7 @@ function applyReviewLook(s) {
   const rejected = s.userData.point.review === "rejected";
   s.material.color.set(rejected ? 0xff6b6b : 0xffffff);
   s.material.opacity = rejected ? 0.45 : 1;
-  s.visible = !rejected || showRejected;
+  s.visible = passes(s.userData.point);
   if (!s.visible && hovered === s) setHover(null);
 }
 
@@ -370,10 +452,12 @@ async function run(fn) {
   try { await fn(); } finally { busy = false; }
 }
 
-// Reviewed clips in the order they were first reviewed (ISO times sort as text).
+// Reviewed clips in the order they were first reviewed (ISO times sort as text),
+// leaving out clips the filter hides (but not the selected one, which a review
+// may have just hidden).
 function history() {
   const key = (s) => s.userData.point.reviewed_at;
-  return sprites.filter(key).sort((a, b) =>
+  return sprites.filter((s) => key(s) && (s.visible || s === selected)).sort((a, b) =>
     key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : a.userData.point.id - b.userData.point.id);
 }
 
@@ -395,7 +479,7 @@ async function goForward() {
   if (selected && selected.userData.point.review == null) await setReview(selected, "kept");
   const next = nearestUnreviewed(selected ? selected.position : controls.target);
   if (next) select(next);
-  else toast("Every clip has been reviewed");
+  else toast(isFiltering() ? "No unreviewed clips match the filter" : "Every clip has been reviewed");
 }
 
 function goBack() {

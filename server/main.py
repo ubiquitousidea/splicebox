@@ -28,6 +28,7 @@ IMAGE_CLIP_SECONDS = 4.0
 async def lifespan(app: FastAPI):
     db.init()
     jobs.recover()
+    media.backfill_file_sizes()  # a stat per source, so not worth a thread
     # Re-queue proxies a restart interrupted.
     for s in db.list_sources():
         if s["proxy_state"] == "pending":
@@ -121,7 +122,8 @@ def upload_sources(files: list[UploadFile]):
             dest.unlink(missing_ok=True)
             raise
         safe = info.pop("browser_safe")
-        source_id = db.add_source(name=name, path=media.rel_path(dest), **info)
+        source_id = db.add_source(name=name, path=media.rel_path(dest),
+                                  file_size=dest.stat().st_size, **info)
         if not safe:
             if info["kind"] == "image":
                 media.make_image_proxy(source_id)

@@ -124,10 +124,30 @@
           <label><input type="checkbox" id="map-labels-on"> Nearest text</label>
           <label>n <input type="number" id="map-labels-n" min="1" max="20" value="5"></label>
         </div>
+        <div id="map-filter">
+          <h3>Filter <button id="map-filter-clear" class="link-btn" title="Show every clip again">Clear</button></h3>
+          <div class="map-filter-grid">
+            <span>Length</span>
+            <input type="number" id="map-f-min-frames" min="0" step="1" placeholder="min" aria-label="Minimum length in frames">
+            <input type="number" id="map-f-max-frames" min="0" step="1" placeholder="max" aria-label="Maximum length in frames">
+            <span class="hint">frames</span>
+            <span>Source</span>
+            <input type="number" id="map-f-min-mb" min="0" step="any" placeholder="min" aria-label="Minimum source file size in MB">
+            <input type="number" id="map-f-max-mb" min="0" step="any" placeholder="max" aria-label="Maximum source file size in MB">
+            <span class="hint">MB</span>
+            <span>Tag</span>
+            <select id="map-f-tag" aria-label="Only clips with this tag"><option value="">All</option></select>
+          </div>
+          <div class="row map-filter-review">
+            <span>Show</span>
+            <label><input type="checkbox" id="map-f-unreviewed"> unreviewed</label>
+            <label><input type="checkbox" id="map-f-kept"> kept</label>
+            <label><input type="checkbox" id="map-f-rejected"> rejected</label>
+          </div>
+        </div>
         <div id="map-review">
           <h3>Review</h3>
           <div class="row">
-            <label><input type="checkbox" id="map-show-rejected"> Show rejected clips</label>
             <button id="map-review-reset" title="Make kept clips unreviewed again (rejections stay)">Reset reviewed</button>
           </div>
           <div id="map-review-progress" class="hint mono"></div>
