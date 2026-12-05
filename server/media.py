@@ -189,6 +189,16 @@ def _exif_time(im: Image.Image) -> str | None:
     return _iso_time(raw)
 
 
+def backfill_file_sizes() -> None:
+    """Record the original's size for sources imported before sizes were stored.
+    A missing file stays NULL, so the next startup tries again."""
+    for src in db.sources_missing_size():
+        try:
+            db.set_file_size(src["id"], abs_path(src["path"]).stat().st_size)
+        except OSError:
+            pass
+
+
 def backfill_capture_dates() -> None:
     """Probe capture times for sources imported before they were recorded."""
     for src in db.sources_missing_capture():

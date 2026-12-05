@@ -1,8 +1,9 @@
-"""Clip-map review: kept / rejected state per clip, and the list of rejection reasons."""
+"""Filter clips review: kept / rejected state per clip, rejection reasons, splitting, and what the filter reads."""
 
 import pytest
 from PIL import Image
 
+from conftest import make_video, needs_ffmpeg
 from server import db
 
 
@@ -90,3 +91,51 @@ def test_reset_clears_kept_only(client, image_clip, tmp_path):
         assert rej["review"] == "rejected" and rej["reject_reason"] == "shaky" and rej["reviewed_at"]
     finally:
         client.delete(f"/api/sources/{src['id']}")
+
+
+@needs_ffmpeg
+def test_split_clip(client, image_clip, tmp_path):
+    path = make_video(tmp_path / "splitme.mp4", 3, audio=False)
+    with open(path, "rb") as f:
+        (src,) = client.post("/api/sources", files=[("files", (path.name, f))]).json()
+    try:
+        clip = client.post("/api/clips", json={"source_id": src["id"], "in_t": 0.5, "out_t": 2.5}).json()
+        cid = clip["id"]
+        client.put(f"/api/clips/{cid}/tags", json={"tags": ["beach"]})
+        client.put(f"/api/clips/{cid}/review", json={"review": "rejected", "reason": "boring"})
+
+        # Each half must keep at least one frame (1/30 s here).
+        for t in (0.5, 0.51, 2.49, 2.5, 3.0, -1.0):
+            assert client.post(f"/api/clips/{cid}/split", json={"t": t}).status_code == 400
+
+        out = client.post(f"/api/clips/{cid}/split", json={"t": 1.25}).json()
+        first, second = out["first"], out["second"]
+        assert first["id"] == cid and (first["in_t"], first["out_t"]) == (0.5, 1.25)
+        assert second["id"] != cid and (second["in_t"], second["out_t"]) == (1.25, 2.5)
+        assert second["name"] == f"{clip['name']} (2)"
+        for half in (first, second):
+            assert half["review"] is None and half["reject_reason"] is None and half["reviewed_at"] is None
+            assert half["tags"] == ["beach"] and not half["embedded"]
+        listed = client.get(f"/api/clips?source_id={src['id']}").json()
+        assert [(c["in_t"], c["out_t"]) for c in listed] == [(0.5, 1.25), (1.25, 2.5)]
+        assert client.get(f"/api/clips/{second['id']}/thumb.jpg").status_code == 200
+    finally:
+        client.delete(f"/api/sources/{src['id']}")
+
+    assert client.post(f"/api/clips/{image_clip['id']}/split", json={"t": 1.0}).status_code == 400
+    assert client.post("/api/clips/999999/split", json={"t": 1.0}).status_code == 404
+
+
+def test_clips_carry_source_file_size(client, image_clip):
+    from server import media
+
+    src = db.get_source(image_clip["source_id"])
+    size = media.abs_path(src["path"]).stat().st_size
+    assert src["file_size"] == size > 0
+    assert image_clip["source_size"] == size
+
+    # Sources imported before sizes were stored get them at startup.
+    db._exec("UPDATE sources SET file_size = NULL WHERE id = ?", (src["id"],))
+    assert client.get(f"/api/clips?source_id={src['id']}").json()[0]["source_size"] is None
+    media.backfill_file_sizes()
+    assert client.get(f"/api/clips?source_id={src['id']}").json()[0]["source_size"] == size

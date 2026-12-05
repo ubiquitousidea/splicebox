@@ -37,7 +37,8 @@ CREATE TABLE IF NOT EXISTS sources (
   fps REAL NOT NULL,           -- 0 for images
   has_audio INTEGER NOT NULL DEFAULT 0,
   captured_at TEXT,            -- ISO capture time from metadata; '' = none found, NULL = not probed
-  created_at TEXT NOT NULL
+  created_at TEXT NOT NULL,
+  file_size INTEGER            -- bytes of the original; NULL = not measured yet
 );
 CREATE TABLE IF NOT EXISTS clips (
   id INTEGER PRIMARY KEY,
@@ -143,6 +144,7 @@ def now() -> str:
 # leaves an existing table alone, so these are added by hand; additive only.
 _ADDED_COLUMNS = [
     ("sources", "captured_at", "TEXT"),
+    ("sources", "file_size", "INTEGER"),
     ("clips", "review", "TEXT"),
     ("clips", "reject_reason", "TEXT"),
     ("clips", "reviewed_at", "TEXT"),
@@ -208,10 +210,11 @@ def _exec(sql: str, args=()) -> int:
 def add_source(**f) -> int:
     return _exec(
         "INSERT INTO sources (kind, name, path, proxy_path, proxy_state, width, height,"
-        " duration, fps, has_audio, captured_at, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+        " duration, fps, has_audio, captured_at, created_at, file_size)"
+        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (f["kind"], f["name"], f["path"], f.get("proxy_path"), f.get("proxy_state", "none"),
          f["width"], f["height"], f["duration"], f["fps"], int(f["has_audio"]),
-         f.get("captured_at") or "", now()),
+         f.get("captured_at") or "", now(), f.get("file_size")),
     )
 
 
@@ -243,6 +246,14 @@ def set_captured_at(source_id: int, value: str | None) -> None:
     _exec("UPDATE sources SET captured_at = ? WHERE id = ?", (value or "", source_id))
 
 
+def set_file_size(source_id: int, size: int) -> None:
+    _exec("UPDATE sources SET file_size = ? WHERE id = ?", (size, source_id))
+
+
+def sources_missing_size() -> list[dict]:
+    return _all("SELECT * FROM sources WHERE file_size IS NULL")
+
+
 def sources_missing_capture() -> list[dict]:
     """Sources imported before capture dates were recorded (NULL, not '')."""
     return _all("SELECT * FROM sources WHERE captured_at IS NULL")
@@ -253,7 +264,7 @@ def sources_missing_capture() -> list[dict]:
 _CLIP_COLS = (
     "c.id, c.source_id, c.name, c.in_t, c.out_t, c.thumb_path, c.created_at,"
     " c.embedding IS NOT NULL AS embedded, c.review, c.reject_reason, c.reviewed_at,"
-    " s.kind, s.width, s.height, s.fps, s.has_audio"
+    " s.kind, s.width, s.height, s.fps, s.has_audio, s.file_size AS source_size"
 )
 
 

@@ -28,6 +28,7 @@ IMAGE_CLIP_SECONDS = 4.0
 async def lifespan(app: FastAPI):
     db.init()
     jobs.recover()
+    media.backfill_file_sizes()  # a stat per source, so not worth a thread
     # Re-queue proxies a restart interrupted.
     for s in db.list_sources():
         if s["proxy_state"] == "pending":
@@ -121,7 +122,8 @@ def upload_sources(files: list[UploadFile]):
             dest.unlink(missing_ok=True)
             raise
         safe = info.pop("browser_safe")
-        source_id = db.add_source(name=name, path=media.rel_path(dest), **info)
+        source_id = db.add_source(name=name, path=media.rel_path(dest),
+                                  file_size=dest.stat().st_size, **info)
         if not safe:
             if info["kind"] == "image":
                 media.make_image_proxy(source_id)
@@ -285,6 +287,35 @@ def patch_clip(clip_id: int, body: ClipPatch):
     else:
         db.update_clip(clip_id, **fields)
     return _clip_out(db.get_clip(clip_id))
+
+
+class SplitIn(BaseModel):
+    t: FiniteFloat
+
+
+@app.post("/api/clips/{clip_id}/split")
+def split_clip(clip_id: int, body: SplitIn):
+    """Split a clip at source time `t`: the clip keeps [in, t] and a new clip
+    gets [t, out] with the same tags. Both halves come back unreviewed, since
+    the old verdict was about the whole clip."""
+    clip = db.get_clip(clip_id) or _404("clip")
+    src = db.get_source(clip["source_id"])
+    if src["kind"] == "image":
+        raise HTTPException(400, "a still image clip can't be split")
+    frame = 1 / (src["fps"] or 30)
+    if not (clip["in_t"] + frame - 1e-6 <= body.t <= clip["out_t"] - frame + 1e-6):
+        raise HTTPException(400, "split point must leave at least one frame on each side")
+    db.update_clip(clip_id, out_t=body.t)
+    db.set_clip_review(clip_id, None)
+    try:
+        db.update_clip(clip_id, thumb_path=media.write_clip_thumb(db.get_clip(clip_id), src))
+    except media.MediaError as exc:
+        print(f"splicebox: no thumbnail for clip {clip_id}: {exc}")
+    second = _create_clip(clip["source_id"], f"{clip['name']} (2)", body.t, clip["out_t"])
+    tags = db.tags_for_clips([clip_id])[clip_id]
+    if tags:
+        second["tags"] = db.set_clip_tags(second["id"], tags)
+    return {"first": _clip_out(db.get_clip(clip_id)), "second": second}
 
 
 @app.delete("/api/clips/{clip_id}")

@@ -16,8 +16,8 @@ function ensureMap() {
       return mod;
     }).catch((err) => {
       mapLoad = null;
-      $("map-status").textContent = "Clip map unavailable (could not load Three.js).";
-      toast(`Clip map failed to load: ${err.message}`, true);
+      $("map-status").textContent = "Filter clips unavailable (could not load Three.js).";
+      toast(`Filter clips failed to load: ${err.message}`, true);
       return null;
     });
   }
