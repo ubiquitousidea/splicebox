@@ -107,47 +107,67 @@
 
     <!-- ================= Map ================= -->
     <section id="view-map" class="view">
-      <div id="map-canvas-wrap">
-        <div id="map-tooltip" hidden></div>
-        <div id="map-status" class="overlay-status"></div>
+      <div class="map-main">
+        <div id="map-toolbar" class="row">
+          <div class="seg" id="map-method">
+            <button data-method="tsne" class="active">t-SNE</button>
+            <button data-method="pca">PCA</button>
+          </div>
+          <div class="seg" id="map-dims">
+            <button data-dims="2" class="active">2D</button>
+            <button data-dims="3">3D</button>
+          </div>
+          <button id="map-filters-toggle" aria-controls="map-filters" title="Show / hide the filters">Filters</button>
+          <label title="Draw the path → has taken through the reviewed clips"><input type="checkbox" id="map-path-on"> Path</label>
+          <label title="Fade every clip except the selected one and its nearest neighbours"><input type="checkbox" id="map-dim-on"> Dim others</label>
+          <span id="map-status" class="hint"></span>
+        </div>
+        <div id="map-filters" hidden>
+          <div class="hist-card">
+            <div class="hist-head"><span>Length</span><span id="map-h-frames-readout" class="mono"></span></div>
+            <canvas id="map-h-frames" title="Drag the handles to set the shortest and longest clip shown"></canvas>
+            <div class="hist-inputs">
+              <input type="number" id="map-f-min-frames" min="0" step="1" placeholder="min" aria-label="Minimum length in frames">
+              –
+              <input type="number" id="map-f-max-frames" min="0" step="1" placeholder="max" aria-label="Maximum length in frames">
+              frames
+            </div>
+          </div>
+          <div class="hist-card">
+            <div class="hist-head"><span>Source size</span><span id="map-h-size-readout" class="mono"></span></div>
+            <canvas id="map-h-size" title="Drag the handles to set the smallest and largest source file shown"></canvas>
+            <div class="hist-inputs">
+              <input type="number" id="map-f-min-mb" min="0" step="any" placeholder="min" aria-label="Minimum source file size in MB">
+              –
+              <input type="number" id="map-f-max-mb" min="0" step="any" placeholder="max" aria-label="Maximum source file size in MB">
+              MB
+            </div>
+          </div>
+          <div class="hist-card filter-misc">
+            <label>Tag
+              <select id="map-f-tag" aria-label="Only clips with this tag"><option value="">All</option></select>
+            </label>
+            <div class="row map-filter-review">
+              <span>Show</span>
+              <label><input type="checkbox" id="map-f-unreviewed"> unreviewed</label>
+              <label><input type="checkbox" id="map-f-kept"> kept</label>
+              <label><input type="checkbox" id="map-f-rejected"> rejected</label>
+            </div>
+            <div><button id="map-filter-clear" title="Show every clip again">Clear filters</button></div>
+          </div>
+        </div>
+        <div id="map-canvas-wrap">
+          <div id="map-tooltip" hidden></div>
+          <div id="map-help" class="overlay-status"></div>
+        </div>
       </div>
       <div id="map-divider" role="separator" aria-orientation="vertical"
            title="Drag to resize; double-click to centre"></div>
       <aside class="map-side">
-        <div class="seg" id="map-method">
-          <button data-method="tsne" class="active">t-SNE</button>
-          <button data-method="pca">PCA</button>
-        </div>
-        <p class="hint">Drag to orbit, scroll to zoom, right-drag to pan.
-          Click a clip to preview it; double-click to add it to the timeline.</p>
-        <div class="row map-labels-opts">
-          <label><input type="checkbox" id="map-labels-on"> Nearest text</label>
-          <label>n <input type="number" id="map-labels-n" min="1" max="20" value="5"></label>
-        </div>
-        <div id="map-filter">
-          <h3>Filter <button id="map-filter-clear" class="link-btn" title="Show every clip again">Clear</button></h3>
-          <div class="map-filter-grid">
-            <span>Length</span>
-            <input type="number" id="map-f-min-frames" min="0" step="1" placeholder="min" aria-label="Minimum length in frames">
-            <input type="number" id="map-f-max-frames" min="0" step="1" placeholder="max" aria-label="Maximum length in frames">
-            <span class="hint">frames</span>
-            <span>Source</span>
-            <input type="number" id="map-f-min-mb" min="0" step="any" placeholder="min" aria-label="Minimum source file size in MB">
-            <input type="number" id="map-f-max-mb" min="0" step="any" placeholder="max" aria-label="Maximum source file size in MB">
-            <span class="hint">MB</span>
-            <span>Tag</span>
-            <select id="map-f-tag" aria-label="Only clips with this tag"><option value="">All</option></select>
-          </div>
-          <div class="row map-filter-review">
-            <span>Show</span>
-            <label><input type="checkbox" id="map-f-unreviewed"> unreviewed</label>
-            <label><input type="checkbox" id="map-f-kept"> kept</label>
-            <label><input type="checkbox" id="map-f-rejected"> rejected</label>
-          </div>
-        </div>
+        <div id="map-selected" class="empty"></div>
         <div id="map-review">
-          <h3>Review</h3>
-          <div class="row">
+          <div class="side-head">
+            <h3>Review</h3>
             <button id="map-review-reset" title="Make kept clips unreviewed again (rejections stay)">Reset reviewed</button>
           </div>
           <div id="map-review-progress" class="hint mono"></div>
@@ -157,7 +177,23 @@
             <kbd>s</kbd> split at playhead<br>
             <kbd>space</kbd> play · <kbd>,</kbd><kbd>.</kbd> frame · <kbd>⇧</kbd>+<kbd>,</kbd><kbd>.</kbd> 1 s</p>
         </div>
-        <div id="map-selected" class="empty">No clip selected.</div>
+        <div>
+          <div class="side-head">
+            <h3>Related clips</h3>
+            <label class="hint">n <input type="number" id="map-related-n" min="1" max="50" value="8"></label>
+          </div>
+          <div id="map-related" class="map-related"></div>
+        </div>
+        <div>
+          <div class="side-head">
+            <h3>Nearest text</h3>
+            <div class="row map-labels-opts">
+              <label><input type="checkbox" id="map-labels-on"> show</label>
+              <label>n <input type="number" id="map-labels-n" min="1" max="20" value="5"></label>
+            </div>
+          </div>
+          <div id="map-labels"></div>
+        </div>
       </aside>
     </section>
 

@@ -198,3 +198,42 @@ def test_backfill_retries_after_a_failed_probe(client, image_source, monkeypatch
     monkeypatch.undo()
     media.backfill_capture_dates()
     assert db.get_source(src["id"])["captured_at"] == ""  # probed: a PNG has no date
+
+
+def test_neighbors_endpoint_and_2d_map(client, image_source, monkeypatch):
+    from server import embed_job
+    import time
+
+    deadline = time.time() + 120
+    while embed_job.snapshot()["state"] == "running" and time.time() < deadline:
+        time.sleep(0.1)
+    monkeypatch.setattr(embed_job, "start", lambda: {})
+    src, clip = image_source
+    others = [client.post("/api/clips", json={"source_id": src["id"], "in_t": 0, "out_t": d}).json()
+              for d in (1, 2, 3)]
+    try:
+        assert client.get("/api/clips/999999/neighbors").status_code == 404
+        assert client.get(f"/api/clips/{clip['id']}/neighbors?n=0").status_code == 422
+
+        # Every other clip in the test library gets a vector far from these.
+        for c in client.get("/api/clips").json():
+            db.set_clip_embedding(c["id"], np.array([0, 0, 1], np.float32).tobytes())
+        db.set_clip_embedding(clip["id"], None)
+        assert client.get(f"/api/clips/{clip['id']}/neighbors").json() == {"pending": True, "neighbors": []}
+
+        unit = lambda v: (np.array(v, np.float32) / np.linalg.norm(v)).astype(np.float32).tobytes()
+        db.set_clip_embedding(clip["id"], unit([1, 0, 0]))
+        db.set_clip_embedding(others[0]["id"], unit([0.2, 1, 0]))
+        db.set_clip_embedding(others[1]["id"], unit([1, 0.1, 0]))
+        db.set_clip_embedding(others[2]["id"], unit([1, 0.5, 0]))
+        out = client.get(f"/api/clips/{clip['id']}/neighbors?n=3").json()
+        assert not out["pending"]
+        assert [n["id"] for n in out["neighbors"]] == [others[1]["id"], others[2]["id"], others[0]["id"]]
+
+        flat = client.get("/api/clips/map?method=pca&dims=2").json()
+        assert flat["dims"] == 2 and flat["points"]
+        assert all(p["z"] == 0 for p in flat["points"])
+        assert client.get("/api/clips/map?dims=4").status_code == 400
+    finally:
+        for c in others:
+            client.delete(f"/api/clips/{c['id']}")
