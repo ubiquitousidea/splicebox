@@ -2,7 +2,7 @@
 //   i  in point at playhead     o  out point at playhead     e  extract clip
 //   space  play/pause           ←/→ one frame                ⇧←/⇧→ one second
 
-import { api, $, el, fmtTime, toast } from "./api.js";
+import { api, $, el, fmtTime, toast, fitCanvas, cssVar } from "./api.js";
 import { state, on, emit, addClipToTimeline } from "./state.js";
 import { tagEditor } from "./tags.js";
 import { segments, histogram, otsu, percentile, quantile } from "./motion.js";
@@ -539,18 +539,6 @@ function renderMotion() {
   btn.disabled = motionExtracting || !segs.length;
   drawGraph(segs);
   drawHist();
-}
-
-function cssVar(name) {
-  return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
-}
-
-function fitCanvas(c) {
-  const dpr = window.devicePixelRatio || 1;
-  const w = Math.max(1, Math.round(c.clientWidth * dpr));
-  const h = Math.max(1, Math.round(c.clientHeight * dpr));
-  if (c.width !== w || c.height !== h) { c.width = w; c.height = h; }
-  return [w, h, dpr];
 }
 
 function drawGraph(segs = currentSegments()) {

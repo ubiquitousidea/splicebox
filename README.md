@@ -1,7 +1,7 @@
 # splicebox
 
 A browser-based video editor with a Python back end. Upload images and videos,
-cut clips with the keyboard, explore your clips in a 3D map of their CLIP
+cut clips with the keyboard, explore your clips in a 2D or 3D map of their CLIP
 embeddings, arrange them on a timeline with cross-fades and keyframed crops,
 and export an mp4.
 
@@ -66,27 +66,37 @@ on the curve. Blue bands show the stretches above the threshold. **Merge gaps
 spikes. **Extract N clips** turns each band into a clip. Results are cached per
 source and rate, so reopening a source shows its curve right away.
 
-**Filter clips.** This is a 3D map of every clip. Each clip is embedded with CLIP by averaging the vectors of 8
-frames sampled across it. Then t-SNE (or PCA) places the whole library in 3D.
-Drag to orbit, scroll to zoom, click to preview, and double-click to add a clip
-to the timeline. The selected clip loops in its panel: `space` plays and
-pauses, `,` / `.` step one frame, `⇧,` / `⇧.` step one second, and the bar
-under the video scrubs through the clip. You can tag the selected clip from its panel. Tick **Nearest
+**Filter clips.** This is a map of every clip. Each clip is embedded with CLIP by averaging the vectors of 8
+frames sampled across it. Then t-SNE (or PCA) lays out the whole library, flat
+(**2D**, the default) or in **3D**. In 2D, drag to pan and scroll to zoom; the
+thumbnails keep their size on screen, so zooming in spreads a crowded group
+apart. In 3D, drag to orbit. Click a clip to preview it, and double-click to add
+it to the timeline. The panel on the right is for the selected clip. It loops
+there: `space` plays and pauses, `,` / `.` step one frame, `⇧,` / `⇧.` step one
+second, and the bar under the video scrubs through the clip. You can tag it and
+review it from the panel.
+
+**Related clips** lists the n clips closest to the selected one by CLIP cosine
+(the real embedding distance, not distance in the layout). On the map they get
+a blue ring and a line from the selected clip, and with **Dim others** ticked
+every other clip fades. Click a related clip to select it. Tick **Nearest
 text** to list the n stock phrases closest to its CLIP vector, from a
 ~850-phrase vocabulary of scenes and subjects (`server/label_vectors.npz`, built
 in `picky`). There is always a nearest phrase, so read the scores against each
 other.
 
 **Reviewing clips.** Click a clip, then press `→` to jump to the
-nearest clip you haven't reviewed yet (in the map's 3D layout). The clip you
+nearest clip you haven't reviewed yet (nearest in the layout on screen, 2D or 3D). The clip you
 leave is marked kept. Press `x` to reject the current clip, or `1`–`9` to
 reject it with one of the numbered reasons listed under **Review** (out of
 focus, motion blur and exposure problem to start with). Add your own with
 **+ reason**, or click a reason to apply it. Press `x` on a rejected clip to
 keep it after all. `←` steps back through the clips you've reviewed, in the
-order you reviewed them, and `→` steps forward again. Under **Filter**, untick
-**rejected** (or kept, or unreviewed) to hide those clips from the map without
-moving anything else.
+order you reviewed them, and `→` steps forward again. With **Path** ticked, the
+map draws the route through the clips you've reviewed, in review order (older
+steps fainter), and a dashed line to the clip `→` will go to next. In
+**Filters**, untick **rejected** (or kept, or unreviewed) to hide those clips
+from the map without moving anything else.
 If only part of a clip is worth keeping, move the playhead to where it
 changes and press `s` (or click **Split at playhead**). The clip keeps the
 part before the playhead, and a new clip with the same tags gets the rest,
@@ -96,12 +106,16 @@ been embedded and the map reloads.
 **Reset reviewed** makes kept clips unreviewed again; rejections stay. Review
 state is saved, so you can pick up where you left off.
 
-**Filtering clips.** The **Filter** section narrows the map to clips whose
-length in frames and source file size (MB) fall within the min and max you
-give (leave either empty for no limit), clips with a given tag, and clips in
-the review states you tick. Hidden clips stay where they are in the layout,
-and `→` / `←` skip them. Stills have no frame count, so the length filter lets
-them through. **Clear** shows everything again. The filter is remembered
+**Filtering clips.** **Filters** in the map's toolbar shows or hides the filter
+bar above the map. Clip length (frames) and source file size (MB) are
+histograms on a log scale. Drag a histogram's left or right handle to set the
+shortest / smallest or longest / largest clip shown, or type exact values under
+it. Drag a handle back to its end to remove that limit. Faint bars count every
+clip; solid bars count the clips the *other* filters let through. You can also
+show only clips with a given tag, or only the review states you tick. Hidden
+clips stay where they are in the layout, and `→` / `←` skip them. Stills have
+no frame count, so the length filter lets them through. **Clear filters** shows
+everything again. The filters, and whether the bar is open, are remembered
 between visits.
 
 **Timeline.** Each timeline has its own aspect ratio, height and frame rate.
@@ -128,7 +142,7 @@ server/
   media.py       ffprobe, proxies, frame grabs, filmstrips, raw frame decoding
   embed.py       CLIP embeddings (image and clip)   embed_job.py  background embedding
   labels.py      nearest stock phrases to a clip's vector (label_vectors.npz)
-  projection.py  t-SNE / PCA to 3D, cached by input fingerprint
+  projection.py  t-SNE / PCA to 2D or 3D, cached by input fingerprint; nearest clips by cosine
   timing.py      where items sit in time; what's visible at time t
   crop.py        crop keyframe interpolation
   render.py      export: Python-composited video + ffmpeg audio graph
@@ -138,6 +152,7 @@ web/             vanilla JS modules; three.js from a CDN for the map
   tags.js        the tag chip editor shared by library, clipper and map
   timing.js, crop.js mirror timing.py / crop.py (tests check crop against a shared fixture)
   motion.js      motion threshold → clip ranges, default threshold (JS only, no Python twin)
+  histfilter.js  the Filter clips range histograms (log axis, min / max handles)
 tests/           pytest; integration tests need ffmpeg, JS checks need node, the embedding test needs the model
 ```
 

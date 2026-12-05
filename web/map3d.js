@@ -1,28 +1,50 @@
-// Filter clips: every clip as a thumbnail sprite at its 3D t-SNE (or PCA)
+// Filter clips: every clip as a thumbnail sprite at its t-SNE (or PCA)
 // position in CLIP-embedding space, so clips that look alike sit together.
+// 2D (the default) is a flat map you pan and zoom, with thumbnails that keep
+// their on-screen size so zooming in pulls a crowded cluster apart; 3D orbits.
 //
 // Review: → steps to the nearest unreviewed clip (marking the one it leaves as
 // kept), ← walks back through the reviewed clips in the order they were first
 // reviewed, `x` rejects / un-rejects and 1–9 reject with a named reason.
 // `s` splits the selected clip at the playhead, so half of it can be rejected.
+// "Nearest" is distance in the layout on screen, so in 2D it is 2D distance.
+// The path → has taken is drawn through the reviewed clips (oldest faintest),
+// with a dashed step to the clip → would pick next.
 //
-// Filter: length in frames, source file size, tag and review state. Clips that
-// fail it are hidden, and → / ← skip them.
+// Related: selecting a clip asks the server for its nearest clips by true
+// CLIP cosine (not layout distance); they get a ring and a line from the
+// selection, the rest can be dimmed, and they are listed in the side panel.
+//
+// Filter (the bar above the map): length in frames and source file size as
+// histograms with min / max handles, tag and review state. Clips that fail it
+// are hidden, and → / ← skip them.
 //
 // Preview: space plays / pauses the selected clip, `,` / `.` step one frame
 // and ⇧, / ⇧. one second. Playback loops the clip's in→out range.
 
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+import { Line2 } from "three/addons/lines/Line2.js";
+import { LineSegments2 } from "three/addons/lines/LineSegments2.js";
+import { LineGeometry } from "three/addons/lines/LineGeometry.js";
+import { LineSegmentsGeometry } from "three/addons/lines/LineSegmentsGeometry.js";
+import { LineMaterial } from "three/addons/lines/LineMaterial.js";
 import { api, $, el, fmtTime, toast } from "./api.js";
 import { state, on, addClipToTimeline } from "./state.js";
 import { tagEditor } from "./tags.js";
+import { rangeHistogram, roundSig } from "./histfilter.js";
 
 const SCALE = 6;        // unit cube → world units
-const SPRITE = 1.2;     // sprite long edge, world units
+const SPRITE = 1.2;     // sprite long edge, world units (3D)
+const SPRITE_2D = 0.8;  // sprite long edge at zoom 1 (2D)
+const VIEW_2D = SCALE * 1.15; // half the visible height of the 2D map at zoom 1
+const BG = 0x0d0f12;
+const ACCENT = 0xf0a63a;
+const ACCENT_2 = 0x3aa0f0;
 
-let renderer, scene, camera, controls, raycaster, group;
+let renderer, scene, camera, controls, raycaster, group, frame, overlay;
 let method = "tsne";
+let dims = 2;
 let layout = null;      // fingerprint of the fit on screen
 let sprites = [];       // THREE.Sprite, each with .userData.point
 let hovered = null;
@@ -30,14 +52,35 @@ let selected = null;
 let running = false;
 let raf = null;
 let statusTimer = null;
+let lastZoom = 1;
 const textures = new Map();
 const loader = new THREE.TextureLoader();
+const lineMats = new Set(); // every live LineMaterial, for resolution updates
+
+const DIMS_KEY = "splicebox.mapDims";
+const PATH_KEY = "splicebox.mapPath";
+const DIM_KEY = "splicebox.mapDim";
+const FILTERS_OPEN_KEY = "splicebox.mapFiltersOpen";
+const NEIGHBORS_KEY = "splicebox.mapNeighbors";
+const store = {
+  get(k, d) { try { const v = localStorage.getItem(k); return v == null ? d : v; } catch { return d; } },
+  set(k, v) { try { localStorage.setItem(k, String(v)); } catch {} },
+};
+dims = store.get(DIMS_KEY, "2") === "3" ? 3 : 2;
+let showPath = store.get(PATH_KEY, "1") === "1";
+let dimOthers = store.get(DIM_KEY, "1") === "1";
+let neighborN = Math.min(50, Math.max(1, Number(store.get(NEIGHBORS_KEY, "8")) || 8));
 
 // "Nearest text": the selected clip's closest stock phrases (server/labels.py).
 const LABELS_KEY = "splicebox.mapLabels";
 let labelOpts = { on: false, n: 5 };
 try { labelOpts = { ...labelOpts, ...JSON.parse(localStorage.getItem(LABELS_KEY) || "{}") }; } catch {}
 let labelSeq = 0;
+
+// The selected clip's nearest clips by CLIP cosine: { id, list: [{id, score}], pending }.
+let neighbors = { id: null, list: [], pending: false };
+let neighborIds = new Set();
+let neighborSeq = 0;
 
 // Review state lives on each point (review, reject_reason, reviewed_at).
 let reasons = [];       // rejection reasons; index i is number key i + 1
@@ -62,6 +105,16 @@ try {
 const FILTER_INPUTS = { minFrames: "map-f-min-frames", maxFrames: "map-f-max-frames", minMB: "map-f-min-mb", maxMB: "map-f-max-mb" };
 const FILTER_BOXES = { unreviewed: "map-f-unreviewed", kept: "map-f-kept", rejected: "map-f-rejected" };
 
+// The two histograms. `value` is null for clips the test doesn't apply to.
+const clipFrames = (p) => (p.fps > 0 ? Math.round(p.duration * p.fps) : null);
+const sourceMB = (p) => (p.source_size != null ? p.source_size / 1e6 : null);
+const HISTS = {
+  frames: { canvas: "map-h-frames", readout: "map-h-frames-readout", min: "minFrames", max: "maxFrames",
+    value: clipFrames, round: (v) => Math.max(1, Math.round(v)), unit: "frames", fmt: (v) => String(v) },
+  size: { canvas: "map-h-size", readout: "map-h-size-readout", min: "minMB", max: "maxMB",
+    value: sourceMB, round: (v) => roundSig(v, 2), unit: "MB", fmt: (v) => String(roundSig(v, 3)) },
+};
+
 // Side panel width as a fraction of the view, set by dragging #map-divider.
 const SPLIT_KEY = "splicebox.mapSplit";
 
@@ -73,24 +126,15 @@ export function init() {
   const wrap = $("map-canvas-wrap");
   renderer = new THREE.WebGLRenderer({ antialias: true });
   renderer.setPixelRatio(window.devicePixelRatio);
-  renderer.setClearColor(0x0d0f12);
+  renderer.setClearColor(BG);
   wrap.prepend(renderer.domElement);
 
   scene = new THREE.Scene();
-  camera = new THREE.PerspectiveCamera(50, 1, 0.1, 200);
-  camera.position.set(9, 6, 11);
-  controls = new OrbitControls(camera, renderer.domElement);
-  controls.enableDamping = true;
-  controls.dampingFactor = 0.1;
-
-  const box = new THREE.LineSegments(
-    new THREE.EdgesGeometry(new THREE.BoxGeometry(SCALE * 2, SCALE * 2, SCALE * 2)),
-    new THREE.LineBasicMaterial({ color: 0x2a2f37 }),
-  );
-  scene.add(box);
   group = new THREE.Group();
-  scene.add(group);
+  overlay = new THREE.Group();
+  scene.add(group, overlay);
   raycaster = new THREE.Raycaster();
+  setupCamera();
 
   new ResizeObserver(resize).observe(wrap);
   initDivider();
@@ -113,13 +157,7 @@ export function init() {
     toast(`Added “${p.name}” to the timeline`);
   });
 
-  for (const b of document.querySelectorAll("#map-method button")) {
-    b.onclick = () => {
-      method = b.dataset.method;
-      for (const o of document.querySelectorAll("#map-method button")) o.classList.toggle("active", o === b);
-      load();
-    };
-  }
+  initToolbar();
   on("clips", () => { if (state.view === "map") load(); });
 
   const labelsBox = $("map-labels-on");
@@ -136,10 +174,23 @@ export function init() {
   };
   labelsBox.addEventListener("change", () => { labelsBox.blur(); changed(); });
   num.addEventListener("change", changed);
+  num.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === "Escape") num.blur(); });
+
+  const relN = $("map-related-n");
+  relN.value = String(neighborN);
+  relN.addEventListener("change", () => {
+    const n = Math.round(Number(relN.value));
+    neighborN = Number.isFinite(n) ? Math.min(50, Math.max(1, n)) : 8;
+    relN.value = String(neighborN);
+    store.set(NEIGHBORS_KEY, neighborN);
+    if (selected) loadNeighbors(selected.userData.point);
+  });
+  relN.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === "Escape") relN.blur(); });
 
   initFilter();
   on("tags", () => { renderTagOptions(); applyFilter(); });
   $("map-review-reset").onclick = async () => {
+    $("map-review-reset").blur();
     const out = await api.post("/api/clips/review/reset");
     for (const s of sprites) {
       const p = s.userData.point;
@@ -147,9 +198,11 @@ export function init() {
     }
     renderProgress();
     if (selected) renderReviewState(selected.userData.point);
+    refresh();
     toast(`${out.cleared} kept clip${out.cleared === 1 ? "" : "s"} marked unreviewed`);
   };
   api.get("/api/reject-reasons").then((r) => { reasons = r; renderReasons(); });
+  clearSelected();
 }
 
 export function onKey(e) {
@@ -180,8 +233,117 @@ export function onKey(e) {
   }
 }
 
+// ---------- toolbar ----------
+
 // A focused input, select or checkbox counts as typing (isTyping), which would
 // swallow the review keys, so each control lets go of focus once it's used.
+function initToolbar() {
+  const segs = (id, attr, current, pick) => {
+    const buttons = document.querySelectorAll(`#${id} button`);
+    for (const b of buttons) {
+      b.classList.toggle("active", b.dataset[attr] === String(current));
+      b.onclick = () => {
+        b.blur();
+        for (const o of buttons) o.classList.toggle("active", o === b);
+        pick(b.dataset[attr]);
+      };
+    }
+  };
+  segs("map-method", "method", method, (m) => { method = m; load(); });
+  segs("map-dims", "dims", dims, (d) => {
+    if (Number(d) === dims) return;
+    dims = Number(d);
+    store.set(DIMS_KEY, dims);
+    setupCamera();
+    load();
+  });
+
+  const toggle = $("map-filters-toggle");
+  const panel = $("map-filters");
+  panel.hidden = store.get(FILTERS_OPEN_KEY, "1") !== "1";
+  toggle.onclick = () => {
+    toggle.blur();
+    panel.hidden = !panel.hidden;
+    store.set(FILTERS_OPEN_KEY, panel.hidden ? "0" : "1");
+    renderFilterBadge();
+    drawHists();
+  };
+  new ResizeObserver(() => drawHists()).observe(panel);
+
+  const box = (id, value, set) => {
+    const b = $(id);
+    b.checked = value;
+    b.addEventListener("change", () => { b.blur(); set(b.checked); });
+  };
+  box("map-path-on", showPath, (v) => { showPath = v; store.set(PATH_KEY, v ? "1" : "0"); renderOverlay(); });
+  box("map-dim-on", dimOthers, (v) => { dimOthers = v; store.set(DIM_KEY, v ? "1" : "0"); refresh(); });
+}
+
+// ---------- camera ----------
+
+// 2D: an orthographic camera looking down -z, pan and zoom only. 3D: orbit.
+function setupCamera() {
+  controls?.dispose();
+  if (frame) { scene.remove(frame); frame.geometry.dispose(); frame.material.dispose(); }
+  const canvas = renderer.domElement;
+  if (dims === 2) {
+    camera = new THREE.OrthographicCamera(-VIEW_2D, VIEW_2D, VIEW_2D, -VIEW_2D, 0.1, 100);
+    camera.position.set(0, 0, 30);
+    controls = new OrbitControls(camera, canvas);
+    controls.enableRotate = false;
+    controls.screenSpacePanning = true;
+    controls.zoomToCursor = true;
+    controls.mouseButtons = { LEFT: THREE.MOUSE.PAN, MIDDLE: THREE.MOUSE.DOLLY, RIGHT: THREE.MOUSE.PAN };
+    controls.touches = { ONE: THREE.TOUCH.PAN, TWO: THREE.TOUCH.DOLLY_PAN };
+    frame = new THREE.LineSegments(
+      new THREE.EdgesGeometry(new THREE.PlaneGeometry(SCALE * 2.1, SCALE * 2.1)),
+      new THREE.LineBasicMaterial({ color: 0x2a2f37 }),
+    );
+    frame.position.z = -0.5;
+    $("map-help").textContent = "Drag to pan, scroll to zoom. Click a clip to preview it; double-click to add it to the timeline.";
+  } else {
+    camera = new THREE.PerspectiveCamera(50, 1, 0.1, 200);
+    camera.position.set(9, 6, 11);
+    controls = new OrbitControls(camera, canvas);
+    frame = new THREE.LineSegments(
+      new THREE.EdgesGeometry(new THREE.BoxGeometry(SCALE * 2, SCALE * 2, SCALE * 2)),
+      new THREE.LineBasicMaterial({ color: 0x2a2f37 }),
+    );
+    $("map-help").textContent = "Drag to orbit, scroll to zoom, right-drag to pan. Click a clip to preview it; double-click to add it to the timeline.";
+  }
+  controls.enableDamping = true;
+  controls.dampingFactor = 0.1;
+  controls.addEventListener("change", onViewChange);
+  scene.add(frame);
+  lastZoom = camera.zoom;
+  resize();
+}
+
+// 2D thumbnails keep their on-screen size, so a zoom refits every sprite.
+function onViewChange() {
+  if (dims !== 2 || camera.zoom === lastZoom) return;
+  lastZoom = camera.zoom;
+  for (const s of sprites) emphasize(s);
+  renderOverlay();
+}
+
+function spriteSize() {
+  return dims === 2 ? SPRITE_2D / camera.zoom : SPRITE;
+}
+
+// Bring a sprite into view. 3D orbits around it, as before; 2D pans only when
+// it is near the edge, so the path stays readable while stepping with →.
+function focusOn(s) {
+  if (dims === 3) { controls.target.copy(s.position); return; }
+  const ndc = s.position.clone().project(camera);
+  if (Math.abs(ndc.x) < 0.75 && Math.abs(ndc.y) < 0.75) return;
+  const d = new THREE.Vector3(s.position.x - controls.target.x, s.position.y - controls.target.y, 0);
+  controls.target.add(d);
+  camera.position.add(d);
+}
+
+// ---------- filter ----------
+
 function initFilter() {
   for (const [k, id] of Object.entries(FILTER_INPUTS)) {
     const input = $(id);
@@ -194,11 +356,24 @@ function initFilter() {
     box.checked = filter[k];
     box.addEventListener("change", () => { box.blur(); filter[k] = box.checked; applyFilter(); });
   }
+  for (const h of Object.values(HISTS)) {
+    h.ctl = rangeHistogram({
+      canvas: $(h.canvas),
+      round: h.round,
+      onChange: (which, v) => {
+        const k = which === "lo" ? h.min : h.max;
+        filter[k] = v == null ? "" : String(v);
+        $(FILTER_INPUTS[k]).value = filter[k];
+        applyFilter();
+      },
+    });
+  }
   const tag = $("map-f-tag");
   tag.addEventListener("change", () => { tag.blur(); filter.tag = tag.value; applyFilter(); });
   $("map-filter-clear").onclick = () => {
+    $("map-filter-clear").blur();
     filter = { ...NO_FILTER };
-    for (const [k, id] of Object.entries(FILTER_INPUTS)) $(id).value = "";
+    for (const id of Object.values(FILTER_INPUTS)) $(id).value = "";
     for (const id of Object.values(FILTER_BOXES)) $(id).checked = true;
     tag.value = "";
     applyFilter();
@@ -211,34 +386,69 @@ function bound(v) {
   return Number.isFinite(n) ? n : null;
 }
 
-function isFiltering() {
-  return Object.keys(FILTER_INPUTS).some((k) => bound(filter[k]) != null)
-    || Object.keys(FILTER_BOXES).some((k) => !filter[k]) || !!filter.tag;
+function inRange(v, lo, hi) {
+  const a = bound(lo), b = bound(hi);
+  return !((a != null && v < a) || (b != null && v > b));
 }
 
-const clipFrames = (p) => (p.fps > 0 ? Math.round(p.duration * p.fps) : null);
+// One predicate per filter, so each histogram can show the clips that pass
+// every filter but its own.
+const TESTS = {
+  review: (p) => filter[p.review ?? "unreviewed"],
+  tag: (p) => !filter.tag || (p.tags ?? []).includes(filter.tag),
+  frames: (p) => { const f = clipFrames(p); return f == null || inRange(f, filter.minFrames, filter.maxFrames); },
+  size: (p) => { const mb = sourceMB(p); return mb == null || inRange(mb, filter.minMB, filter.maxMB); },
+};
 
-function passes(p) {
-  if (!filter[p.review ?? "unreviewed"]) return false;
-  if (filter.tag && !(p.tags ?? []).includes(filter.tag)) return false;
-  const frames = clipFrames(p);
-  if (frames != null) {
-    const lo = bound(filter.minFrames), hi = bound(filter.maxFrames);
-    if ((lo != null && frames < lo) || (hi != null && frames > hi)) return false;
-  }
-  if (p.source_size != null) {
-    const mb = p.source_size / 1e6;
-    const lo = bound(filter.minMB), hi = bound(filter.maxMB);
-    if ((lo != null && mb < lo) || (hi != null && mb > hi)) return false;
-  }
+function passes(p, except = null) {
+  for (const k in TESTS) if (k !== except && !TESTS[k](p)) return false;
   return true;
 }
 
+function activeFilters() {
+  let n = 0;
+  if (bound(filter.minFrames) != null || bound(filter.maxFrames) != null) n++;
+  if (bound(filter.minMB) != null || bound(filter.maxMB) != null) n++;
+  if (filter.tag) n++;
+  if (Object.keys(FILTER_BOXES).some((k) => !filter[k])) n++;
+  return n;
+}
+
+const isFiltering = () => activeFilters() > 0;
+
 function applyFilter() {
   try { localStorage.setItem(FILTER_KEY, JSON.stringify(filter)); } catch {}
-  $("map-filter-clear").disabled = !isFiltering();
-  for (const s of sprites) applyReviewLook(s);
+  refresh();
   renderCount();
+}
+
+function renderFilterBadge() {
+  const n = activeFilters();
+  const t = $("map-filters-toggle");
+  t.textContent = `Filters${n ? ` · ${n} on` : ""} ${$("map-filters").hidden ? "▾" : "▴"}`;
+  t.classList.toggle("filtering", n > 0);
+  $("map-filter-clear").disabled = !n;
+}
+
+function drawHists() {
+  renderFilterBadge();
+  if ($("map-filters").hidden) return;
+  const points = sprites.map((s) => s.userData.point);
+  for (const [key, h] of Object.entries(HISTS)) {
+    const all = [], passing = [];
+    for (const p of points) {
+      const v = h.value(p);
+      if (v == null) continue;
+      all.push(v);
+      if (passes(p, key)) passing.push(v);
+    }
+    const lo = bound(filter[h.min]), hi = bound(filter[h.max]);
+    h.ctl.draw(all, passing, lo, hi);
+    const range = lo == null && hi == null ? "any"
+      : lo == null ? `≤ ${h.fmt(hi)}` : hi == null ? `≥ ${h.fmt(lo)}` : `${h.fmt(lo)}–${h.fmt(hi)}`;
+    const kept = passing.filter((v) => (lo == null || v >= lo) && (hi == null || v <= hi)).length;
+    $(h.readout).textContent = `${range} ${h.unit} · ${kept} / ${all.length}`;
+  }
 }
 
 // Tags on the clips in the map, plus the chosen one so it never vanishes from the list.
@@ -250,6 +460,8 @@ function renderTagOptions() {
     ...[...names].sort().map((t) => el("option", { value: t, selected: t === filter.tag }, t)),
   );
 }
+
+// ---------- layout ----------
 
 // The canvas follows through the ResizeObserver on its wrap. CSS min/max-width
 // keep both sides usable whatever fraction is stored.
@@ -321,13 +533,24 @@ function resize() {
   renderer.setSize(w, h, false);
   renderer.domElement.style.width = "100%";
   renderer.domElement.style.height = "100%";
-  camera.aspect = w / h;
+  if (camera.isOrthographicCamera) {
+    const a = w / h;
+    camera.left = -VIEW_2D * a;
+    camera.right = VIEW_2D * a;
+    camera.top = VIEW_2D;
+    camera.bottom = -VIEW_2D;
+  } else {
+    camera.aspect = w / h;
+  }
   camera.updateProjectionMatrix();
+  for (const m of lineMats) m.resolution.set(w, h);
 }
 
 async function load() {
   clearTimeout(statusTimer);
-  const data = await api.get(`/api/clips/map?method=${method}`);
+  const data = await api.get(`/api/clips/map?method=${method}&dims=${dims}`);
+  // The toggles moved on while this was in flight; the newer load wins.
+  if (data.method !== method || data.dims !== dims) return;
   embedPending = data.pending;
   if (data.layout !== layout) {
     layout = data.layout;
@@ -337,7 +560,6 @@ async function load() {
     for (const s of sprites) {
       const p = byId.get(s.userData.point.id);
       if (p) s.userData.point = p;
-      applyReviewLook(s);
     }
     if (selected) {
       const p = selected.userData.point;
@@ -345,10 +567,10 @@ async function load() {
       if (nameEl) nameEl.textContent = p.name;
       renderReviewState(p);
     }
+    refresh();
   }
   renderProgress();
   renderTagOptions();
-  $("map-filter-clear").disabled = !isFiltering();
   const status = $("map-status");
   if (!data.points.length && !data.pending) {
     status.textContent = "No clips yet. Cut some in the Clipper.";
@@ -364,7 +586,7 @@ function renderCount() {
   const shown = sprites.filter((s) => s.visible).length;
   const hidden = sprites.length - shown;
   $("map-status").textContent = (hidden ? `${shown} of ${sprites.length} clips shown` : `${shown} clip${shown === 1 ? "" : "s"}`)
-    + ` · ${method === "tsne" ? "t-SNE" : "PCA"} of CLIP embeddings`;
+    + ` · ${dims}D ${method === "tsne" ? "t-SNE" : "PCA"} of CLIP embeddings`;
 }
 
 async function pollEmbedding(pending) {
@@ -409,8 +631,9 @@ function thumbTexture(p) {
 function fitSprite(s, k = 1) {
   const img = s.material.map?.image;
   const aspect = img && img.width ? img.width / img.height : 16 / 9;
-  const w = aspect >= 1 ? SPRITE : SPRITE * aspect;
-  const h = aspect >= 1 ? SPRITE / aspect : SPRITE;
+  const size = spriteSize();
+  const w = aspect >= 1 ? size : size * aspect;
+  const h = aspect >= 1 ? size / aspect : size;
   s.scale.set(w * k, h * k, 1);
 }
 
@@ -424,10 +647,15 @@ function build(points) {
     if (again) select(again, false);
     else clearSelected();
   }
+  refresh();
 }
 
 function addSprite(p, pos) {
-  const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: thumbTexture(p) }));
+  // No depth writes: sprites are transparent, so three.js already draws them
+  // back to front, and renderOrder alone then lifts the selection, its
+  // neighbours and the path over everything (in 3D a faded clip in front
+  // would otherwise still hide them).
+  const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: thumbTexture(p), depthWrite: false }));
   s.position.copy(pos);
   s.userData.point = p;
   fitSprite(s);
@@ -436,15 +664,139 @@ function addSprite(p, pos) {
   return s;
 }
 
-// ---------- review ----------
+const spriteFor = (id) => sprites.find((s) => s.userData.point.id === id) ?? null;
+
+// ---------- look: review state, filter, focus ----------
+
+// Every clip's visibility, opacity and size, then the overlay and histograms.
+// Called whenever review state, the filter, the selection or its neighbours change.
+function refresh() {
+  for (const s of sprites) { applyReviewLook(s); emphasize(s); }
+  renderOverlay();
+  drawHists();
+  renderRelated();
+}
+
+function focusing() {
+  return dimOthers && selected && neighbors.id === selected.userData.point.id && !neighbors.pending;
+}
 
 function applyReviewLook(s) {
-  const rejected = s.userData.point.review === "rejected";
+  const p = s.userData.point;
+  const rejected = p.review === "rejected";
+  const faded = focusing() && s !== selected && !neighborIds.has(p.id);
   s.material.color.set(rejected ? 0xff6b6b : 0xffffff);
-  s.material.opacity = rejected ? 0.45 : 1;
-  s.visible = passes(s.userData.point);
+  s.material.opacity = (rejected ? 0.45 : 1) * (faded ? 0.22 : 1);
+  s.visible = passes(p);
   if (!s.visible && hovered === s) setHover(null);
 }
+
+function emphasize(s) {
+  if (!s) return;
+  const related = neighborIds.has(s.userData.point.id);
+  fitSprite(s, s === selected ? 1.6 : s === hovered ? 1.3 : related ? 1.15 : 1);
+  s.renderOrder = s === selected || s === hovered ? 2 : related ? 1 : 0;
+  const o = s.userData.outline;
+  if (o) {
+    const pad = spriteSize() * 0.12;
+    o.position.copy(s.position);
+    o.scale.set(s.scale.x + pad, s.scale.y + pad, 1);
+    o.renderOrder = s.renderOrder - 0.5;
+    o.visible = s.visible;
+  }
+}
+
+function lineMaterial(opts) {
+  const m = new LineMaterial({ linewidth: 2, transparent: true, depthWrite: false, ...opts });
+  const wrap = $("map-canvas-wrap");
+  m.resolution.set(wrap.clientWidth || 1, wrap.clientHeight || 1);
+  lineMats.add(m);
+  return m;
+}
+
+function lerpColor(t, from, to) {
+  return new THREE.Color(from).lerp(new THREE.Color(to), t);
+}
+
+// Rings round the selection and its neighbours, lines to the neighbours, the
+// review path and the dashed next step. Rebuilt from scratch: it is small.
+// Draw order (renderOrder): clips 0 < lines 0.25 < neighbour rings 0.5 <
+// neighbours 1 < selection ring 1.5 < selection and hovered clip 2.
+function renderOverlay() {
+  for (const s of sprites) delete s.userData.outline;
+  for (const o of [...overlay.children]) {
+    overlay.remove(o);
+    if (!o.isSprite) o.geometry.dispose(); // sprites share one geometry
+    lineMats.delete(o.material);
+    o.material.dispose();
+  }
+  const at = (s) => [s.position.x, s.position.y, s.position.z];
+
+  if (showPath) renderPath(at);
+  if (!selected) return;
+
+  const ring = (s, color) => {
+    const o = new THREE.Sprite(new THREE.SpriteMaterial({ color, depthWrite: false }));
+    s.userData.outline = o;
+    overlay.add(o);
+    emphasize(s);
+  };
+  ring(selected, ACCENT);
+  if (neighbors.id !== selected.userData.point.id) return;
+
+  const positions = [], colors = [];
+  const n = neighbors.list.length;
+  neighbors.list.forEach((nb, i) => {
+    const s = spriteFor(nb.id);
+    if (!s || !s.visible) return;
+    ring(s, ACCENT_2);
+    positions.push(...at(selected), ...at(s));
+    const c = lerpColor(n > 1 ? (0.65 * i) / (n - 1) : 0, ACCENT_2, BG);
+    colors.push(c.r, c.g, c.b, c.r, c.g, c.b);
+  });
+  if (positions.length) {
+    const g = new LineSegmentsGeometry();
+    g.setPositions(positions);
+    g.setColors(colors);
+    const lines = new LineSegments2(g, lineMaterial({ vertexColors: true, linewidth: 1.5, opacity: 0.8 }));
+    lines.renderOrder = 0.25;
+    overlay.add(lines);
+  }
+}
+
+// The reviewed clips in review order, faint → bright, then a dashed step to
+// wherever → goes next.
+function renderPath(at) {
+  const h = history();
+  if (h.length >= 2) {
+    const positions = [], colors = [];
+    h.forEach((s, i) => {
+      positions.push(...at(s));
+      const c = lerpColor(0.2 + (0.8 * i) / (h.length - 1), BG, ACCENT);
+      colors.push(c.r, c.g, c.b);
+    });
+    const g = new LineGeometry();
+    g.setPositions(positions);
+    g.setColors(colors);
+    const line = new Line2(g, lineMaterial({ vertexColors: true, linewidth: 2.5 }));
+    line.renderOrder = 0.25;
+    overlay.add(line);
+  }
+  const next = selected && peekForward();
+  if (next) {
+    const g = new LineGeometry();
+    g.setPositions([...at(selected), ...at(next)]);
+    const k = dims === 2 ? 1 / camera.zoom : 1;
+    const line = new Line2(g, lineMaterial({
+      color: ACCENT, linewidth: 2, dashed: true, dashSize: 0.18 * k, gapSize: 0.12 * k, opacity: 0.9,
+    }));
+    line.computeLineDistances();
+    line.renderOrder = 0.25;
+    overlay.add(line);
+  }
+}
+
+// ---------- review ----------
 
 async function run(fn) {
   if (busy) return;
@@ -471,13 +823,18 @@ function nearestUnreviewed(from) {
   return best;
 }
 
-async function goForward() {
+// Where → goes from here, without going there: after ← it retraces the
+// history; otherwise the nearest unreviewed clip.
+function peekForward() {
   const h = history();
   const i = selected ? h.indexOf(selected) : -1;
-  // Went back with ←: → retraces the history before finding new clips.
-  if (i >= 0 && i < h.length - 1) { select(h[i + 1]); return; }
+  if (i >= 0 && i < h.length - 1) return h[i + 1];
+  return nearestUnreviewed(selected ? selected.position : controls.target);
+}
+
+async function goForward() {
+  const next = peekForward();
   if (selected && selected.userData.point.review == null) await setReview(selected, "kept");
-  const next = nearestUnreviewed(selected ? selected.position : controls.target);
   if (next) select(next);
   else toast(isFiltering() ? "No unreviewed clips match the filter" : "Every clip has been reviewed");
 }
@@ -523,8 +880,8 @@ async function splitSelected() {
   s.userData.point = { ...p, ...first, x: p.x, y: p.y, z: p.z };
   s.material.map = thumbTexture(s.userData.point);
   s.material.needsUpdate = true;
-  applyReviewLook(s);
-  const pos = s.position.clone().add(new THREE.Vector3(0.4, -0.3, 0));
+  const off = spriteSize() * 0.4;
+  const pos = s.position.clone().add(new THREE.Vector3(off, -off * 0.75, 0));
   sprites.push(addSprite({ ...second, x: p.x, y: p.y, z: p.z }, pos));
   select(s, false);
   renderProgress();
@@ -539,7 +896,7 @@ async function setReview(s, review, reason = null) {
   p.review = out.review;
   p.reject_reason = out.reject_reason;
   p.reviewed_at = out.reviewed_at;
-  applyReviewLook(s);
+  refresh();
   renderProgress();
   renderCount();
   if (s === selected) renderReviewState(p);
@@ -557,7 +914,7 @@ function renderReviewState(p) {
   if (line) {
     line.className = `review-state${p.review ? ` ${p.review}` : ""}`;
     line.textContent = p.review === "rejected" ? `Rejected${p.reject_reason ? ` · ${p.reject_reason}` : ""}`
-      : p.review === "kept" ? "Kept" : "";
+      : p.review === "kept" ? "Kept" : "Unreviewed";
   }
   renderReasons();
 }
@@ -596,9 +953,16 @@ function clearSelected() {
   const panel = $("map-selected");
   panel.querySelector("video")?.pause();
   cur = null;
+  selected = null;
+  neighbors = { id: null, list: [], pending: false };
+  neighborIds = new Set();
+  ++neighborSeq;
+  ++labelSeq;
   panel.classList.add("empty");
-  panel.textContent = "No clip selected.";
+  panel.replaceChildren("No clip selected. Click one, or press ", el("kbd", {}, "→"), ".");
+  $("map-labels").replaceChildren();
   renderReasons();
+  refresh();
 }
 
 function pick(e) {
@@ -608,12 +972,6 @@ function pick(e) {
   // The raycaster doesn't skip invisible objects (hidden rejected clips).
   const hits = raycaster.intersectObjects(sprites.filter((s) => s.visible), false);
   return hits[0]?.object ?? null;
-}
-
-function emphasize(s) {
-  if (!s) return;
-  fitSprite(s, s === selected ? 1.6 : s === hovered ? 1.3 : 1);
-  s.renderOrder = s === selected || s === hovered ? 1 : 0;
 }
 
 function setHover(s, e) {
@@ -639,8 +997,64 @@ function select(s, retarget = true) {
   selected = s;
   emphasize(prev);
   emphasize(s);
-  if (retarget) controls.target.copy(s.position);
+  if (retarget) focusOn(s);
   showSelected(s.userData.point);
+  loadNeighbors(s.userData.point);
+}
+
+// ---------- related clips ----------
+
+// `quiet` re-checks a pending clip without clearing what is on screen.
+async function loadNeighbors(p, quiet = false) {
+  const seq = ++neighborSeq;
+  if (!quiet) {
+    neighbors = { id: p.id, list: [], pending: true };
+    neighborIds = new Set();
+    refresh();
+  }
+  let data;
+  try {
+    data = await api.get(`/api/clips/${p.id}/neighbors?n=${neighborN}`);
+  } catch (err) {
+    if (seq === neighborSeq) $("map-related").replaceChildren(el("div", { class: "hint" }, `Related clips failed: ${err.message}`));
+    return;
+  }
+  if (seq !== neighborSeq) return;
+  if (data.pending) {
+    neighbors = { id: p.id, list: [], pending: true };
+    renderRelated();
+    // The server has started the embed job; check again until it lands.
+    setTimeout(() => {
+      if (seq === neighborSeq && state.view === "map" && selected?.userData.point.id === p.id) loadNeighbors(p, true);
+    }, 2000);
+    return;
+  }
+  neighbors = { id: p.id, list: data.neighbors, pending: false };
+  neighborIds = new Set(data.neighbors.map((n) => n.id));
+  refresh();
+}
+
+function renderRelated() {
+  const box = $("map-related");
+  if (!selected) { box.replaceChildren(el("div", { class: "hint" }, "Select a clip to see the clips most like it.")); return; }
+  if (neighbors.id !== selected.userData.point.id || neighbors.pending) {
+    box.replaceChildren(el("div", { class: "hint" }, neighbors.pending && neighbors.id === selected.userData.point.id
+      ? "Waiting for this clip's embedding…" : "Finding related clips…"));
+    return;
+  }
+  if (!neighbors.list.length) { box.replaceChildren(el("div", { class: "hint" }, "No other embedded clips.")); return; }
+  box.replaceChildren(...neighbors.list.map((nb) => {
+    const s = spriteFor(nb.id);
+    if (!s) return null; // embedded since the map loaded
+    const p = s.userData.point;
+    return el("div", {
+      class: `rel${s.visible ? "" : " hidden"}${p.review ? ` ${p.review}` : ""}`,
+      title: s.visible ? `${p.name} · ${p.duration.toFixed(1)} s · cosine ${nb.score.toFixed(3)}` : `${p.name} (hidden by the filter)`,
+      onclick: () => { if (s.visible) select(s); },
+    },
+    el("img", { src: `${p.thumb_url}?v=${p.in_t}-${p.out_t}`, alt: "", loading: "lazy" }),
+    el("div", { class: "meta" }, el("span", { class: "nm" }, p.name), el("span", { class: "score mono" }, nb.score.toFixed(2))));
+  }));
 }
 
 function showSelected(p) {
@@ -664,7 +1078,8 @@ function showSelected(p) {
     el("div", { class: "row", style: { marginTop: "8px" } },
       el("button", {
         class: "primary",
-        onclick: async () => {
+        onclick: async (e) => {
+          e.currentTarget.blur();
           await addClipToTimeline(p.id);
           toast(`Added “${p.name}” to the timeline`);
         },
@@ -677,7 +1092,7 @@ function showSelected(p) {
       }, "Open source"),
       ...(p.kind === "image" ? [] : [el("button", {
         title: "Split this clip in two at the playhead (s)",
-        onclick: () => run(splitSelected),
+        onclick: (e) => { e.currentTarget.blur(); run(splitSelected); },
       }, "Split at playhead")])),
     tagEditor({
       tags: p.tags ?? [],
@@ -687,7 +1102,6 @@ function showSelected(p) {
         return out.tags;
       },
     }),
-    el("div", { class: "labels-slot" }),
   );
   renderReviewState(p);
   renderLabels(p);
@@ -764,8 +1178,7 @@ function updateTransport() {
 
 // `quiet` re-checks a pending clip without flashing the loading line.
 async function renderLabels(p, quiet = false) {
-  const slot = $("map-selected").querySelector(".labels-slot");
-  if (!slot) return;
+  const slot = $("map-labels");
   const seq = ++labelSeq;
   if (!labelOpts.on) { slot.replaceChildren(); return; }
   if (!quiet) slot.replaceChildren(el("div", { class: "hint" }, "Finding nearest text…"));
@@ -787,7 +1200,7 @@ async function renderLabels(p, quiet = false) {
     // The server has started the embed job; check again until it lands, unless
     // the selection, the options or the view changed in the meantime.
     setTimeout(() => {
-      if (seq === labelSeq && state.view === "map" && slot.isConnected) renderLabels(p, true);
+      if (seq === labelSeq && state.view === "map") renderLabels(p, true);
     }, 2000);
     return;
   }
@@ -797,7 +1210,6 @@ async function renderLabels(p, quiet = false) {
   const base = top - 0.05;
   const barPct = (s) => Math.max(4, Math.min(100, ((s - base) / (top - base)) * 100));
   slot.replaceChildren(
-    el("h3", { style: { marginTop: "12px" } }, "Nearest text"),
     el("ol", { class: "labels" }, ...data.labels.map((l) => el("li", {},
       el("span", {}, l.text),
       el("span", { class: "score mono" }, l.score.toFixed(2)),

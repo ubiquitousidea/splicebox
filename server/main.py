@@ -404,8 +404,8 @@ def embed_status():
 
 
 @app.get("/api/clips/map")
-def clip_map(method: str = "tsne"):
-    """Every embedded clip as a point in 3D.
+def clip_map(method: str = "tsne", dims: int = 3):
+    """Every embedded clip as a point in 2D or 3D (z is 0 in 2D).
 
     Clips still waiting for a vector are counted in `pending` rather than
     embedded here: on a first run that would mean downloading the model inside
@@ -413,6 +413,8 @@ def clip_map(method: str = "tsne"):
     """
     if method not in projection.METHODS:
         raise HTTPException(400, f"unknown method {method!r}")
+    if dims not in projection.DIMS:
+        raise HTTPException(400, f"dims must be one of {projection.DIMS}")
     clips = db.list_clips()
     vectors = db.get_clip_embeddings()
     done = [c for c in clips if c["id"] in vectors]
@@ -420,15 +422,31 @@ def clip_map(method: str = "tsne"):
     if pending:
         embed_job.start()
     if not done:
-        return {"method": method, "points": [], "layout": None, "pending": pending}
+        return {"method": method, "dims": dims, "points": [], "layout": None, "pending": pending}
 
     stacked = np.vstack([np.frombuffer(vectors[c["id"]], dtype=np.float32) for c in done])
-    coords, layout = projection.projected(stacked, [c["id"] for c in done], method)
+    coords, layout = projection.projected(stacked, [c["id"] for c in done], method, dims)
     points = []
     for out, (x, y, z) in zip(_clips_out(done), coords):
         out.update(x=float(x), y=float(y), z=float(z))
         points.append(out)
-    return {"method": method, "points": points, "layout": layout, "pending": pending}
+    return {"method": method, "dims": dims, "points": points, "layout": layout, "pending": pending}
+
+
+@app.get("/api/clips/{clip_id}/neighbors")
+def clip_neighbors(clip_id: int, n: int = Query(8, ge=1, le=50)):
+    """The embedded clips most like this one by CLIP cosine, best first."""
+    db.get_clip(clip_id) or _404("clip")
+    vectors = db.get_clip_embeddings()
+    if clip_id not in vectors:
+        embed_job.start()
+        return {"pending": True, "neighbors": []}
+    # Vectors of another width (a model change mid-library) can't be compared.
+    width = len(vectors[clip_id])
+    ids = [i for i, b in vectors.items() if len(b) == width]
+    stacked = np.vstack([np.frombuffer(vectors[i], dtype=np.float32) for i in ids])
+    found = projection.nearest_clips(ids, stacked, clip_id, n)
+    return {"pending": False, "neighbors": [{"id": i, "score": round(s, 4)} for i, s in found]}
 
 
 # ---------- timelines ----------
