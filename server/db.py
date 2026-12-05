@@ -47,7 +47,10 @@ CREATE TABLE IF NOT EXISTS clips (
   out_t REAL NOT NULL,
   thumb_path TEXT,             -- relative to DATA_DIR
   embedding BLOB,              -- float32 unit CLIP vector; NULL = not embedded yet
-  created_at TEXT NOT NULL
+  created_at TEXT NOT NULL,
+  review TEXT,                 -- NULL = unreviewed | kept | rejected (clip map review)
+  reject_reason TEXT,          -- only when rejected; NULL = no reason given
+  reviewed_at TEXT             -- first review; orders the map's back/forward history
 );
 CREATE INDEX IF NOT EXISTS clips_source ON clips(source_id);
 CREATE TABLE IF NOT EXISTS timelines (
@@ -124,6 +127,11 @@ CREATE TABLE IF NOT EXISTS motion (
   created_at TEXT NOT NULL,
   PRIMARY KEY (source_id, stride)
 );
+-- Rejection reasons offered in the clip map, bound to number keys 1-9 in order.
+CREATE TABLE IF NOT EXISTS reject_reasons (
+  position INTEGER PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE
+);
 """
 
 
@@ -135,7 +143,13 @@ def now() -> str:
 # leaves an existing table alone, so these are added by hand; additive only.
 _ADDED_COLUMNS = [
     ("sources", "captured_at", "TEXT"),
+    ("clips", "review", "TEXT"),
+    ("clips", "reject_reason", "TEXT"),
+    ("clips", "reviewed_at", "TEXT"),
 ]
+
+DEFAULT_REJECT_REASONS = ["out of focus", "motion blur", "exposure problem"]
+MAX_REJECT_REASONS = 9
 
 
 def _add_column_if_missing(conn, table: str, col: str, decl: str) -> None:
@@ -148,10 +162,17 @@ def init() -> None:
     for d in (DATA_DIR, ORIGINALS_DIR, PROXIES_DIR, CACHE_DIR, MODELS_DIR, EXPORTS_DIR):
         d.mkdir(parents=True, exist_ok=True)
     with connect() as conn:
+        # First: journal_mode can't change inside the transaction the seeding opens.
+        conn.execute("PRAGMA journal_mode = WAL")
+        # Seed the reasons only when the table is new, so deleted defaults stay deleted.
+        fresh_reasons = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'reject_reasons'"
+        ).fetchone() is None
         conn.executescript(SCHEMA)
         for table, col, decl in _ADDED_COLUMNS:
             _add_column_if_missing(conn, table, col, decl)
-        conn.execute("PRAGMA journal_mode = WAL")
+        if fresh_reasons:
+            _write_reject_reasons(conn, DEFAULT_REJECT_REASONS)
 
 
 @contextmanager
@@ -231,7 +252,8 @@ def sources_missing_capture() -> list[dict]:
 
 _CLIP_COLS = (
     "c.id, c.source_id, c.name, c.in_t, c.out_t, c.thumb_path, c.created_at,"
-    " c.embedding IS NOT NULL AS embedded, s.kind, s.width, s.height, s.has_audio"
+    " c.embedding IS NOT NULL AS embedded, c.review, c.reject_reason, c.reviewed_at,"
+    " s.kind, s.width, s.height, s.fps, s.has_audio"
 )
 
 
@@ -299,6 +321,51 @@ def set_clip_embedding_if_range(
             (blob, clip_id, in_t, out_t),
         )
         return cur.rowcount > 0
+
+
+# ---------- review (clip map) ----------
+
+def set_clip_review(clip_id: int, review: str | None, reason: str | None = None) -> None:
+    """`review` None clears the clip back to unreviewed; otherwise kept | rejected.
+
+    `reviewed_at` is set only the first time, so changing a reason doesn't
+    reorder the review history.
+    """
+    if review is None:
+        _exec("UPDATE clips SET review = NULL, reject_reason = NULL, reviewed_at = NULL"
+              " WHERE id = ?", (clip_id,))
+        return
+    reason = reason if review == "rejected" else None
+    _exec(
+        "UPDATE clips SET review = ?, reject_reason = ?,"
+        " reviewed_at = COALESCE(reviewed_at, ?) WHERE id = ?",
+        (review, reason, now(), clip_id),
+    )
+
+
+def reset_kept() -> int:
+    """Make kept clips unreviewed again; rejections stay."""
+    with connect() as conn:
+        return conn.execute(
+            "UPDATE clips SET review = NULL, reviewed_at = NULL WHERE review = 'kept'"
+        ).rowcount
+
+
+def list_reject_reasons() -> list[str]:
+    return [r["name"] for r in _all("SELECT name FROM reject_reasons ORDER BY position")]
+
+
+def _write_reject_reasons(conn, names) -> list[str]:
+    names = normalize_tags(names)[:MAX_REJECT_REASONS]
+    conn.execute("DELETE FROM reject_reasons")
+    conn.executemany("INSERT INTO reject_reasons (position, name) VALUES (?, ?)",
+                     list(enumerate(names)))
+    return names
+
+
+def set_reject_reasons(names) -> list[str]:
+    with connect() as conn:
+        return _write_reject_reasons(conn, names)
 
 
 # ---------- tags ----------

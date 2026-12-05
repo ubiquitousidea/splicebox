@@ -1,5 +1,12 @@
 // Clip map: every clip as a thumbnail sprite at its 3D t-SNE (or PCA) position
 // in CLIP-embedding space, so clips that look alike sit together.
+//
+// Review: → steps to the nearest unreviewed clip (marking the one it leaves as
+// kept), ← walks back through the reviewed clips in the order they were first
+// reviewed, `x` rejects / un-rejects and 1–9 reject with a named reason.
+//
+// Preview: space plays / pauses the selected clip, `,` / `.` step one frame
+// and ⇧, / ⇧. one second. Playback loops the clip's in→out range.
 
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
@@ -28,6 +35,21 @@ let labelOpts = { on: false, n: 5 };
 try { labelOpts = { ...labelOpts, ...JSON.parse(localStorage.getItem(LABELS_KEY) || "{}") }; } catch {}
 let labelSeq = 0;
 
+// Review state lives on each point (review, reject_reason, reviewed_at).
+const REVIEW_KEY = "splicebox.mapShowRejected";
+let showRejected = true;
+try { showRejected = localStorage.getItem(REVIEW_KEY) !== "0"; } catch {}
+let reasons = [];       // rejection reasons; index i is number key i + 1
+let embedPending = 0;   // the status line belongs to the embed poll while > 0
+let busy = false;       // a review request is in flight; drop keys until it lands
+
+// Side panel width as a fraction of the view, set by dragging #map-divider.
+const SPLIT_KEY = "splicebox.mapSplit";
+
+// The selected clip's preview: { video, p, head, time }, or null for an image
+// or no selection.
+let cur = null;
+
 export function init() {
   const wrap = $("map-canvas-wrap");
   renderer = new THREE.WebGLRenderer({ antialias: true });
@@ -52,6 +74,7 @@ export function init() {
   raycaster = new THREE.Raycaster();
 
   new ResizeObserver(resize).observe(wrap);
+  initDivider();
 
   const canvas = renderer.domElement;
   let down = null;
@@ -92,8 +115,95 @@ export function init() {
     try { localStorage.setItem(LABELS_KEY, JSON.stringify(labelOpts)); } catch {}
     if (selected) renderLabels(selected.userData.point);
   };
-  labelsBox.addEventListener("change", changed);
+  labelsBox.addEventListener("change", () => { labelsBox.blur(); changed(); });
   num.addEventListener("change", changed);
+
+  // A focused checkbox counts as typing (isTyping), which would swallow the review keys.
+  const rejBox = $("map-show-rejected");
+  rejBox.checked = showRejected;
+  rejBox.addEventListener("change", () => {
+    rejBox.blur();
+    showRejected = rejBox.checked;
+    try { localStorage.setItem(REVIEW_KEY, showRejected ? "1" : "0"); } catch {}
+    for (const s of sprites) applyReviewLook(s);
+    renderCount();
+  });
+  $("map-review-reset").onclick = async () => {
+    const out = await api.post("/api/clips/review/reset");
+    for (const s of sprites) {
+      const p = s.userData.point;
+      if (p.review === "kept") { p.review = null; p.reviewed_at = null; }
+    }
+    renderProgress();
+    if (selected) renderReviewState(selected.userData.point);
+    toast(`${out.cleared} kept clip${out.cleared === 1 ? "" : "s"} marked unreviewed`);
+  };
+  api.get("/api/reject-reasons").then((r) => { reasons = r; renderReasons(); });
+}
+
+export function onKey(e) {
+  // e.code, because Shift turns `,` / `.` into `<` / `>` in e.key.
+  if (e.key === " " || e.code === "Comma" || e.code === "Period") {
+    e.preventDefault();
+    if (!cur) return;
+    if (e.key === " ") togglePlay();
+    else {
+      const d = e.shiftKey ? 1 : frameLen();
+      step(e.code === "Comma" ? -d : d);
+    }
+  } else if (e.key === "ArrowRight") {
+    e.preventDefault();
+    run(goForward);
+  } else if (e.key === "ArrowLeft") {
+    e.preventDefault();
+    run(goBack);
+  } else if (e.key === "x" || e.key === "X") {
+    e.preventDefault();
+    run(toggleReject);
+  } else if (/^[1-9]$/.test(e.key) && Number(e.key) <= reasons.length) {
+    e.preventDefault();
+    run(() => rejectWith(Number(e.key) - 1));
+  }
+}
+
+// The canvas follows through the ResizeObserver on its wrap. CSS min/max-width
+// keep both sides usable whatever fraction is stored.
+function initDivider() {
+  const view = $("view-map");
+  const side = view.querySelector(".map-side");
+  const bar = $("map-divider");
+  let frac = 0.5;
+  try {
+    const saved = Number(localStorage.getItem(SPLIT_KEY));
+    if (saved > 0 && saved < 1) frac = saved;
+  } catch {}
+  const apply = () => { side.style.width = `${(frac * 100).toFixed(2)}%`; };
+  const save = () => { try { localStorage.setItem(SPLIT_KEY, String(frac)); } catch {} };
+  apply();
+
+  bar.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    bar.setPointerCapture(e.pointerId);
+    bar.classList.add("dragging");
+    document.body.classList.add("col-resizing");
+  });
+  bar.addEventListener("pointermove", (e) => {
+    if (!bar.hasPointerCapture(e.pointerId)) return;
+    const r = view.getBoundingClientRect();
+    frac = Math.min(0.9, Math.max(0.1, (r.right - e.clientX) / r.width));
+    apply();
+  });
+  const end = (e) => {
+    if (!bar.hasPointerCapture(e.pointerId)) return;
+    bar.releasePointerCapture(e.pointerId);
+    bar.classList.remove("dragging");
+    document.body.classList.remove("col-resizing");
+    save();
+  };
+  bar.addEventListener("pointerup", end);
+  bar.addEventListener("pointercancel", end);
+  bar.addEventListener("dblclick", () => { frac = 0.5; apply(); save(); });
 }
 
 export function show() {
@@ -105,6 +215,7 @@ export function show() {
     if (!running) return;
     controls.update();
     renderer.render(scene, camera);
+    updateTransport();
     raf = requestAnimationFrame(loop);
   };
   loop();
@@ -132,6 +243,7 @@ function resize() {
 async function load() {
   clearTimeout(statusTimer);
   const data = await api.get(`/api/clips/map?method=${method}`);
+  embedPending = data.pending;
   if (data.layout !== layout) {
     layout = data.layout;
     build(data.points);
@@ -140,23 +252,33 @@ async function load() {
     for (const s of sprites) {
       const p = byId.get(s.userData.point.id);
       if (p) s.userData.point = p;
+      applyReviewLook(s);
     }
     if (selected) {
-      const p = byId.get(selected.userData.point.id);
-      if (p) {
-        const nameEl = $("map-selected").querySelector(".name");
-        if (nameEl) nameEl.textContent = p.name;
-      }
+      const p = selected.userData.point;
+      const nameEl = $("map-selected").querySelector(".name");
+      if (nameEl) nameEl.textContent = p.name;
+      renderReviewState(p);
     }
   }
+  renderProgress();
   const status = $("map-status");
   if (!data.points.length && !data.pending) {
     status.textContent = "No clips yet. Cut some in the Clipper.";
   } else if (data.pending) {
     pollEmbedding(data.pending);
   } else {
-    status.textContent = `${data.points.length} clip${data.points.length === 1 ? "" : "s"} · ${method === "tsne" ? "t-SNE" : "PCA"} of CLIP embeddings`;
+    renderCount();
   }
+}
+
+function renderCount() {
+  if (embedPending || !sprites.length) return;
+  const shown = sprites.filter((s) => s.visible).length;
+  const hidden = sprites.length - shown;
+  $("map-status").textContent = `${shown} clip${shown === 1 ? "" : "s"}`
+    + (hidden ? ` (${hidden} rejected hidden)` : "")
+    + ` · ${method === "tsne" ? "t-SNE" : "PCA"} of CLIP embeddings`;
 }
 
 async function pollEmbedding(pending) {
@@ -209,6 +331,7 @@ function build(points) {
     s.position.set(p.x * SCALE, p.y * SCALE, p.z * SCALE);
     s.userData.point = p;
     fitSprite(s);
+    applyReviewLook(s);
     group.add(s);
     return s;
   });
@@ -221,18 +344,150 @@ function build(points) {
   }
 }
 
+// ---------- review ----------
+
+function applyReviewLook(s) {
+  const rejected = s.userData.point.review === "rejected";
+  s.material.color.set(rejected ? 0xff6b6b : 0xffffff);
+  s.material.opacity = rejected ? 0.45 : 1;
+  s.visible = !rejected || showRejected;
+  if (!s.visible && hovered === s) setHover(null);
+}
+
+async function run(fn) {
+  if (busy) return;
+  busy = true;
+  try { await fn(); } finally { busy = false; }
+}
+
+// Reviewed clips in the order they were first reviewed (ISO times sort as text).
+function history() {
+  const key = (s) => s.userData.point.reviewed_at;
+  return sprites.filter(key).sort((a, b) =>
+    key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : a.userData.point.id - b.userData.point.id);
+}
+
+function nearestUnreviewed(from) {
+  let best = null, bestD = Infinity;
+  for (const s of sprites) {
+    if (s === selected || !s.visible || s.userData.point.review != null) continue;
+    const d = s.position.distanceToSquared(from);
+    if (d < bestD) { best = s; bestD = d; }
+  }
+  return best;
+}
+
+async function goForward() {
+  const h = history();
+  const i = selected ? h.indexOf(selected) : -1;
+  // Went back with ←: → retraces the history before finding new clips.
+  if (i >= 0 && i < h.length - 1) { select(h[i + 1]); return; }
+  if (selected && selected.userData.point.review == null) await setReview(selected, "kept");
+  const next = nearestUnreviewed(selected ? selected.position : controls.target);
+  if (next) select(next);
+  else toast("Every clip has been reviewed");
+}
+
+function goBack() {
+  const h = history();
+  const i = selected ? h.indexOf(selected) : -1;
+  if (i > 0) select(h[i - 1]);
+  else if (i === -1 && h.length) select(h[h.length - 1]);
+  else toast(h.length ? "Start of the review history" : "Nothing reviewed yet");
+}
+
+function needSelected() {
+  if (!selected) toast("Select a clip first (click one, or press →)");
+  return selected;
+}
+
+async function toggleReject() {
+  const s = needSelected();
+  if (!s) return;
+  // Un-rejecting is a decision too, so the clip becomes kept rather than unreviewed.
+  await setReview(s, s.userData.point.review === "rejected" ? "kept" : "rejected");
+}
+
+async function rejectWith(i) {
+  const s = needSelected();
+  if (s && reasons[i]) await setReview(s, "rejected", reasons[i]);
+}
+
+// Not emitted as "clips": that would reload the map in the middle of a review.
+async function setReview(s, review, reason = null) {
+  const p = s.userData.point;
+  const out = await api.put(`/api/clips/${p.id}/review`, { review, reason });
+  p.review = out.review;
+  p.reject_reason = out.reject_reason;
+  p.reviewed_at = out.reviewed_at;
+  applyReviewLook(s);
+  renderProgress();
+  renderCount();
+  if (s === selected) renderReviewState(p);
+}
+
+function renderProgress() {
+  const n = sprites.length;
+  const reviewed = sprites.filter((s) => s.userData.point.review != null).length;
+  const rejected = sprites.filter((s) => s.userData.point.review === "rejected").length;
+  $("map-review-progress").textContent = n ? `Reviewed ${reviewed} / ${n} · ${rejected} rejected` : "";
+}
+
+function renderReviewState(p) {
+  const line = $("map-selected").querySelector(".review-state");
+  if (line) {
+    line.className = `review-state${p.review ? ` ${p.review}` : ""}`;
+    line.textContent = p.review === "rejected" ? `Rejected${p.reject_reason ? ` · ${p.reject_reason}` : ""}`
+      : p.review === "kept" ? "Kept" : "";
+  }
+  renderReasons();
+}
+
+async function saveReasons(next) {
+  reasons = await api.put("/api/reject-reasons", { reasons: next });
+  renderReasons();
+}
+
+function renderReasons() {
+  const cur = selected?.userData.point;
+  const chips = reasons.map((r, i) => el("span", {
+    class: `reason${cur?.review === "rejected" && cur.reject_reason === r ? " active" : ""}`,
+    title: `Reject the selected clip: ${r}`,
+    onclick: () => run(() => rejectWith(i)),
+  },
+  el("kbd", {}, String(i + 1)), r,
+  el("span", {
+    class: "x", title: "Remove this reason",
+    onclick: (e) => { e.stopPropagation(); saveReasons(reasons.filter((_, j) => j !== i)); },
+  }, "×")));
+  let input = null;
+  if (reasons.length < 9) {
+    input = el("input", {
+      class: "reason-input", placeholder: "+ reason", maxlength: 64, "aria-label": "Add rejection reason",
+      onkeydown: (e) => {
+        if (e.key === "Enter" && input.value.trim()) saveReasons([...reasons, input.value]);
+        else if (e.key === "Escape") input.blur();
+      },
+    });
+  }
+  $("map-reasons").replaceChildren(...chips, input);
+}
+
 function clearSelected() {
   const panel = $("map-selected");
   panel.querySelector("video")?.pause();
+  cur = null;
   panel.classList.add("empty");
   panel.textContent = "No clip selected.";
+  renderReasons();
 }
 
 function pick(e) {
   const r = renderer.domElement.getBoundingClientRect();
   const ndc = new THREE.Vector2(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1);
   raycaster.setFromCamera(ndc, camera);
-  const hits = raycaster.intersectObjects(sprites, false);
+  // The raycaster doesn't skip invisible objects (hidden rejected clips).
+  const hits = raycaster.intersectObjects(sprites.filter((s) => s.visible), false);
   return hits[0]?.object ?? null;
 }
 
@@ -272,23 +527,19 @@ function select(s, retarget = true) {
 function showSelected(p) {
   const panel = $("map-selected");
   panel.classList.remove("empty");
-  let media;
+  panel.querySelector("video")?.pause();
+  let media, transport = null;
   if (p.kind === "image") {
+    cur = null;
     media = el("img", { src: `/api/sources/${p.source_id}/media`, style: { width: "100%", borderRadius: "6px" } });
   } else {
-    // Loop just the clip's range.
-    media = el("video", { src: `/api/sources/${p.source_id}/media#t=${p.in_t},${p.out_t}`, muted: true, autoplay: true, playsinline: true });
-    media.muted = true;
-    media.addEventListener("timeupdate", () => {
-      if (media.currentTime >= p.out_t - 0.03 || media.currentTime < p.in_t - 0.5) {
-        media.currentTime = p.in_t;
-        media.play().catch(() => {});
-      }
-    });
+    [media, transport] = buildPlayer(p);
   }
   panel.replaceChildren(
     media,
+    ...(transport ? [transport] : []),
     el("div", { class: "name" }, p.name),
+    el("div", { class: "review-state" }),
     el("div", { class: "hint mono" }, p.kind === "image" ? `still · ${p.duration.toFixed(1)} s`
       : `${fmtTime(p.in_t)} → ${fmtTime(p.out_t)} · ${p.duration.toFixed(2)} s`),
     el("div", { class: "row", style: { marginTop: "8px" } },
@@ -315,7 +566,77 @@ function showSelected(p) {
     }),
     el("div", { class: "labels-slot" }),
   );
+  renderReviewState(p);
   renderLabels(p);
+}
+
+// ---------- preview transport ----------
+
+// The video plus its transport row (play button, scrub bar over in→out, time).
+// Looping happens in updateTransport, on the render loop.
+function buildPlayer(p) {
+  const video = el("video", { src: `/api/sources/${p.source_id}/media#t=${p.in_t},${p.out_t}`, muted: true, autoplay: true, playsinline: true });
+  video.muted = true;
+  const play = el("button", { class: "map-play", title: "Play / pause (space)" }, "▶");
+  play.onclick = () => { play.blur(); togglePlay(); };
+  video.addEventListener("play", () => (play.textContent = "❚❚"));
+  video.addEventListener("pause", () => (play.textContent = "▶"));
+  video.addEventListener("click", togglePlay);
+
+  const head = el("div", { class: "head" });
+  const scrub = el("div", { class: "map-scrub", title: "Drag to scrub" }, head);
+  const seek = (e) => {
+    const r = scrub.getBoundingClientRect();
+    if (!r.width) return;
+    const f = Math.min(Math.max((e.clientX - r.left) / r.width, 0), 1);
+    video.currentTime = clampToClip(p, p.in_t + f * (p.out_t - p.in_t));
+  };
+  scrub.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    scrub.setPointerCapture(e.pointerId);
+    video.pause();
+    seek(e);
+  });
+  scrub.addEventListener("pointermove", (e) => scrub.hasPointerCapture(e.pointerId) && seek(e));
+
+  const time = el("span", { class: "mono map-time" });
+  cur = { video, p, head, time };
+  updateTransport();
+  return [video, el("div", { class: "transport map-transport" }, play, scrub, time)];
+}
+
+function frameLen() {
+  return 1 / (cur?.p.fps || 30);
+}
+
+// Inside the clip, and before its last frame so a step never lands past out.
+function clampToClip(p, t) {
+  return Math.min(Math.max(t, p.in_t), Math.max(p.in_t, p.out_t - 1 / (p.fps || 30)));
+}
+
+function togglePlay() {
+  if (!cur) return;
+  const v = cur.video;
+  if (v.paused) v.play().catch(() => {}); else v.pause();
+}
+
+function step(dt) {
+  const v = cur.video;
+  v.pause();
+  v.currentTime = clampToClip(cur.p, v.currentTime + dt);
+}
+
+// Called every animation frame while the map is showing.
+function updateTransport() {
+  if (!cur) return;
+  const { video: v, p, head, time } = cur;
+  if (!v.paused && (v.currentTime >= p.out_t - frameLen() / 2 || v.currentTime < p.in_t - 0.5)) {
+    v.currentTime = p.in_t;
+  }
+  const dur = p.out_t - p.in_t;
+  const rel = Math.min(Math.max(v.currentTime - p.in_t, 0), dur);
+  head.style.left = `${dur > 0 ? (rel / dur) * 100 : 0}%`;
+  time.textContent = `${fmtTime(rel)} / ${fmtTime(dur)}`;
 }
 
 // `quiet` re-checks a pending clip without flashing the loading line.

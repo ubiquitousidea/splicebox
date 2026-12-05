@@ -9,6 +9,7 @@ import threading
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Literal
 
 import numpy as np
 from fastapi import FastAPI, HTTPException, Query, Request, UploadFile
@@ -302,6 +303,40 @@ def put_clip_tags(clip_id: int, body: TagsIn):
     return _clip_out(db.get_clip(clip_id))
 
 
+class ReviewIn(BaseModel):
+    review: Literal["kept", "rejected"] | None
+    reason: str | None = Field(None, max_length=db.MAX_TAG_LEN)
+
+
+@app.put("/api/clips/{clip_id}/review")
+def put_clip_review(clip_id: int, body: ReviewIn):
+    """Clip-map review state: unreviewed (null), kept, or rejected with an optional reason."""
+    db.get_clip(clip_id) or _404("clip")
+    reason = (db.normalize_tags([body.reason]) or [None])[0] if body.reason else None
+    db.set_clip_review(clip_id, body.review, reason)
+    return _clip_out(db.get_clip(clip_id))
+
+
+@app.post("/api/clips/review/reset")
+def reset_review():
+    """Make every kept clip unreviewed again. Rejections stay."""
+    return {"ok": True, "cleared": db.reset_kept()}
+
+
+class ReasonsIn(BaseModel):
+    reasons: list[str] = Field(max_length=db.MAX_REJECT_REASONS)
+
+
+@app.get("/api/reject-reasons")
+def get_reject_reasons():
+    return db.list_reject_reasons()
+
+
+@app.put("/api/reject-reasons")
+def put_reject_reasons(body: ReasonsIn):
+    return db.set_reject_reasons(body.reasons)
+
+
 @app.get("/api/clips/{clip_id}/labels")
 def clip_labels(clip_id: int, n: int = Query(5, ge=1, le=50)):
     """The stock phrases nearest this clip's CLIP vector (see labels.py)."""
@@ -547,5 +582,19 @@ def download_export(export_id: int):
     return FileResponse(path, media_type="video/mp4", filename=path.name)
 
 
+class _WebFiles(StaticFiles):
+    """The front end, revalidated on every load.
+
+    With no Cache-Control the browser caches by heuristic, and a hard reload
+    doesn't always refetch ES modules, so an edit to web/ could go unseen.
+    no-cache still lets the browser keep a copy; it just checks the ETag first.
+    """
+
+    def file_response(self, *args, **kwargs):
+        response = super().file_response(*args, **kwargs)
+        response.headers["Cache-Control"] = "no-cache"
+        return response
+
+
 # Last, so every /api route above wins over a same-named static file.
-app.mount("/", StaticFiles(directory=WEB_DIR, html=True), name="web")
+app.mount("/", _WebFiles(directory=WEB_DIR, html=True), name="web")
