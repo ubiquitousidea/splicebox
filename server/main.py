@@ -582,5 +582,19 @@ def download_export(export_id: int):
     return FileResponse(path, media_type="video/mp4", filename=path.name)
 
 
+class _WebFiles(StaticFiles):
+    """The front end, revalidated on every load.
+
+    With no Cache-Control the browser caches by heuristic, and a hard reload
+    doesn't always refetch ES modules, so an edit to web/ could go unseen.
+    no-cache still lets the browser keep a copy; it just checks the ETag first.
+    """
+
+    def file_response(self, *args, **kwargs):
+        response = super().file_response(*args, **kwargs)
+        response.headers["Cache-Control"] = "no-cache"
+        return response
+
+
 # Last, so every /api route above wins over a same-named static file.
-app.mount("/", StaticFiles(directory=WEB_DIR, html=True), name="web")
+app.mount("/", _WebFiles(directory=WEB_DIR, html=True), name="web")
