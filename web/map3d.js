@@ -2,12 +2,16 @@
 // position in CLIP-embedding space, so clips that look alike sit together.
 // 2D (the default) is a flat map you pan and zoom, with thumbnails that keep
 // their on-screen size so zooming in pulls a crowded cluster apart; 3D orbits.
+// Grid hides the canvas and shows a 3×3 of DOM cells: the selected clip in the
+// middle and its 8 nearest clips by CLIP cosine around it, best ranks on the
+// edges. Clicking a cell recentres on it; hovering plays it. The 2D layout
+// stays loaded underneath, so → still walks it.
 //
 // Review: → steps to the nearest unreviewed clip (marking the one it leaves as
 // kept), ← walks back through the reviewed clips in the order they were first
 // reviewed, `x` rejects / un-rejects and 1–9 reject with a named reason.
 // `s` splits the selected clip at the playhead, so half of it can be rejected.
-// "Nearest" is distance in the layout on screen, so in 2D it is 2D distance.
+// "Nearest" is distance in the layout, so in 2D (and Grid) it is 2D distance.
 // The path → has taken is drawn through the reviewed clips (oldest faintest),
 // with a dashed step to the clip → would pick next.
 //
@@ -66,6 +70,9 @@ const store = {
   get(k, d) { try { const v = localStorage.getItem(k); return v == null ? d : v; } catch { return d; } },
   set(k, v) { try { localStorage.setItem(k, String(v)); } catch {} },
 };
+// Grid shows the 2D layout's data as a 3×3 of the selection and its nearest
+// clips, so the layout is still loaded (→ walks it) but the canvas is hidden.
+let grid = store.get(DIMS_KEY, "2") === "grid";
 dims = store.get(DIMS_KEY, "2") === "3" ? 3 : 2;
 let showPath = store.get(PATH_KEY, "1") === "1";
 let dimOthers = store.get(DIM_KEY, "1") === "1";
@@ -78,6 +85,9 @@ try { labelOpts = { ...labelOpts, ...JSON.parse(localStorage.getItem(LABELS_KEY)
 let labelSeq = 0;
 
 // The selected clip's nearest clips by CLIP cosine: { id, list: [{id, score}], pending }.
+// The list always holds NEIGHBOR_FETCH clips, so the grid can skip the ones the
+// filter hides; rings, lines and the side panel use the first neighborN.
+const NEIGHBOR_FETCH = 50;
 let neighbors = { id: null, list: [], pending: false };
 let neighborIds = new Set();
 let neighborSeq = 0;
@@ -158,6 +168,7 @@ export function init() {
   });
 
   initToolbar();
+  applyMode();
   on("clips", () => { if (state.view === "map") load(); });
 
   const labelsBox = $("map-labels-on");
@@ -183,7 +194,8 @@ export function init() {
     neighborN = Number.isFinite(n) ? Math.min(50, Math.max(1, n)) : 8;
     relN.value = String(neighborN);
     store.set(NEIGHBORS_KEY, neighborN);
-    if (selected) loadNeighbors(selected.userData.point);
+    setNeighborIds();
+    refresh();
   });
   relN.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === "Escape") relN.blur(); });
 
@@ -250,12 +262,24 @@ function initToolbar() {
     }
   };
   segs("map-method", "method", method, (m) => { method = m; load(); });
-  segs("map-dims", "dims", dims, (d) => {
-    if (Number(d) === dims) return;
-    dims = Number(d);
-    store.set(DIMS_KEY, dims);
-    setupCamera();
-    load();
+  segs("map-dims", "dims", grid ? "grid" : dims, (d) => {
+    const nextGrid = d === "grid";
+    const nextDims = d === "3" ? 3 : 2;
+    if (nextGrid === grid && nextDims === dims) return;
+    store.set(DIMS_KEY, d);
+    grid = nextGrid;
+    if (nextDims !== dims) {
+      dims = nextDims;
+      setupCamera();
+      applyMode();
+      load();
+    } else {
+      // 2D ↔ grid: the same layout and camera, so only what is drawn changes.
+      applyMode();
+      refresh();
+      renderCount();
+      if (!grid && selected) focusOn(selected);
+    }
   });
 
   const toggle = $("map-filters-toggle");
@@ -300,7 +324,6 @@ function setupCamera() {
       new THREE.LineBasicMaterial({ color: 0x2a2f37 }),
     );
     frame.position.z = -0.5;
-    $("map-help").textContent = "Drag to pan, scroll to zoom. Click a clip to preview it; double-click to add it to the timeline.";
   } else {
     camera = new THREE.PerspectiveCamera(50, 1, 0.1, 200);
     camera.position.set(9, 6, 11);
@@ -309,7 +332,6 @@ function setupCamera() {
       new THREE.EdgesGeometry(new THREE.BoxGeometry(SCALE * 2, SCALE * 2, SCALE * 2)),
       new THREE.LineBasicMaterial({ color: 0x2a2f37 }),
     );
-    $("map-help").textContent = "Drag to orbit, scroll to zoom, right-drag to pan. Click a clip to preview it; double-click to add it to the timeline.";
   }
   controls.enableDamping = true;
   controls.dampingFactor = 0.1;
@@ -317,6 +339,22 @@ function setupCamera() {
   scene.add(frame);
   lastZoom = camera.zoom;
   resize();
+}
+
+const HELP = {
+  2: "Drag to pan, scroll to zoom. Click a clip to preview it; double-click to add it to the timeline.",
+  3: "Drag to orbit, scroll to zoom, right-drag to pan. Click a clip to preview it; double-click to add it to the timeline.",
+  grid: "Click a clip to center it, hover to play it; double-click to add it to the timeline.",
+};
+
+// Canvas or grid, and the toolbar controls that only mean something on the canvas.
+function applyMode() {
+  renderer.domElement.style.display = grid ? "none" : "";
+  $("map-grid").hidden = !grid;
+  for (const id of ["map-path-on", "map-dim-on"]) $(id).disabled = grid;
+  $("map-help").textContent = HELP[grid ? "grid" : dims];
+  setHover(null);
+  if (!grid) stopGridVideos();
 }
 
 // 2D thumbnails keep their on-screen size, so a zoom refits every sprite.
@@ -511,7 +549,8 @@ export function show() {
   const loop = () => {
     if (!running) return;
     controls.update();
-    renderer.render(scene, camera);
+    if (grid) loopGridVideos();
+    else renderer.render(scene, camera);
     updateTransport();
     raf = requestAnimationFrame(loop);
   };
@@ -524,6 +563,7 @@ export function hide() {
   clearTimeout(statusTimer);
   const v = $("map-selected").querySelector("video");
   v?.pause();
+  stopGridVideos();
 }
 
 function resize() {
@@ -586,7 +626,8 @@ function renderCount() {
   const shown = sprites.filter((s) => s.visible).length;
   const hidden = sprites.length - shown;
   $("map-status").textContent = (hidden ? `${shown} of ${sprites.length} clips shown` : `${shown} clip${shown === 1 ? "" : "s"}`)
-    + ` · ${dims}D ${method === "tsne" ? "t-SNE" : "PCA"} of CLIP embeddings`;
+    + (grid ? ` · grid of the ${GRID_N} nearest by CLIP cosine`
+      : ` · ${dims}D ${method === "tsne" ? "t-SNE" : "PCA"} of CLIP embeddings`);
 }
 
 async function pollEmbedding(pending) {
@@ -675,6 +716,7 @@ function refresh() {
   renderOverlay();
   drawHists();
   renderRelated();
+  renderGrid();
 }
 
 function focusing() {
@@ -745,8 +787,9 @@ function renderOverlay() {
   if (neighbors.id !== selected.userData.point.id) return;
 
   const positions = [], colors = [];
-  const n = neighbors.list.length;
-  neighbors.list.forEach((nb, i) => {
+  const list = related();
+  const n = list.length;
+  list.forEach((nb, i) => {
     const s = spriteFor(nb.id);
     if (!s || !s.visible) return;
     ring(s, ACCENT_2);
@@ -1014,7 +1057,7 @@ async function loadNeighbors(p, quiet = false) {
   }
   let data;
   try {
-    data = await api.get(`/api/clips/${p.id}/neighbors?n=${neighborN}`);
+    data = await api.get(`/api/clips/${p.id}/neighbors?n=${NEIGHBOR_FETCH}`);
   } catch (err) {
     if (seq === neighborSeq) $("map-related").replaceChildren(el("div", { class: "hint" }, `Related clips failed: ${err.message}`));
     return;
@@ -1030,8 +1073,18 @@ async function loadNeighbors(p, quiet = false) {
     return;
   }
   neighbors = { id: p.id, list: data.neighbors, pending: false };
-  neighborIds = new Set(data.neighbors.map((n) => n.id));
+  setNeighborIds();
   refresh();
+}
+
+// The first neighborN of the fetched neighbours: the ones with rings, lines
+// and a place in the side panel.
+function related() {
+  return neighbors.list.slice(0, neighborN);
+}
+
+function setNeighborIds() {
+  neighborIds = new Set(related().map((n) => n.id));
 }
 
 function renderRelated() {
@@ -1043,7 +1096,7 @@ function renderRelated() {
     return;
   }
   if (!neighbors.list.length) { box.replaceChildren(el("div", { class: "hint" }, "No other embedded clips.")); return; }
-  box.replaceChildren(...neighbors.list.map((nb) => {
+  box.replaceChildren(...related().map((nb) => {
     const s = spriteFor(nb.id);
     if (!s) return null; // embedded since the map loaded
     const p = s.userData.point;
@@ -1055,6 +1108,129 @@ function renderRelated() {
     el("img", { src: `${p.thumb_url}?v=${p.in_t}-${p.out_t}`, alt: "", loading: "lazy" }),
     el("div", { class: "meta" }, el("span", { class: "nm" }, p.name), el("span", { class: "score mono" }, nb.score.toFixed(2))));
   }));
+}
+
+// ---------- grid ----------
+
+// The selection in the middle cell and its GRID_N nearest clips by CLIP
+// cosine around it, skipping clips the filter hides. Cells are row-major 0–8
+// with the selection in 4: ranks 1–4 take the edges (top, right, bottom,
+// left), 5–8 the corners (top-right, then clockwise).
+const GRID_N = 8;
+const SLOTS = [1, 5, 7, 3, 2, 8, 6, 0];
+let gridCells = null;   // 9 × { root, key, s, p, video }, kept while a clip is selected
+let gridClicked = null; // the point a click picked, so a double-click adds that one
+                        // even though the first click has already recentred the grid
+
+function renderGrid() {
+  if (!grid) return;
+  const box = $("map-grid");
+  if (!selected) {
+    stopGridVideos();
+    gridCells = null;
+    box.replaceChildren(el("div", { class: "hint grid-empty" },
+      "No clip selected. Press ", el("kbd", {}, "→"), " for the nearest unreviewed clip, or pick one in 2D."));
+    return;
+  }
+  if (!gridCells) {
+    gridCells = Array.from({ length: 9 }, () => gridCell());
+    box.replaceChildren(...gridCells.map((c) => c.root));
+  }
+  const items = Array(9).fill(null);
+  items[4] = { s: selected, score: null };
+  if (neighbors.id === selected.userData.point.id && !neighbors.pending) {
+    let k = 0;
+    for (const nb of neighbors.list) {
+      if (k === GRID_N) break;
+      const s = spriteFor(nb.id);
+      if (s?.visible) items[SLOTS[k++]] = { s, score: nb.score };
+    }
+  } else {
+    for (const i of SLOTS) items[i] = "pending";
+  }
+  items.forEach((it, i) => fillCell(gridCells[i], it, i === 4));
+}
+
+function gridCell() {
+  const c = { root: el("div", { class: "cell blank" }), key: null, s: null, p: null, video: null };
+  c.root.addEventListener("click", (e) => {
+    if (e.detail > 1 || !c.s) return;
+    gridClicked = c.p;
+    if (c.s !== selected) select(c.s);
+  });
+  c.root.addEventListener("dblclick", async () => {
+    const p = gridClicked;
+    if (!p) return;
+    await addClipToTimeline(p.id);
+    toast(`Added “${p.name}” to the timeline`);
+  });
+  c.root.addEventListener("pointerenter", () => startCellVideo(c));
+  c.root.addEventListener("pointerleave", () => stopCellVideo(c));
+  return c;
+}
+
+// Rebuilt only when the cell's clip (or its range, after a split) changes, so
+// a hover video keeps playing through review and filter refreshes.
+function fillCell(c, it, center) {
+  const p = it && it !== "pending" ? it.s.userData.point : null;
+  const key = p ? `${p.id}:${p.in_t}-${p.out_t}` : String(it);
+  c.s = p ? it.s : null;
+  c.p = p;
+  if (c.key !== key) {
+    c.key = key;
+    stopCellVideo(c);
+    c.root.replaceChildren();
+    if (p) {
+      c.root.append(
+        el("img", { src: `${p.thumb_url}?v=${p.in_t}-${p.out_t}`, alt: "", draggable: false }),
+        el("div", { class: "cap" }, el("span", { class: "nm" }), el("span", { class: "score mono" })),
+      );
+      if (c.root.matches(":hover")) startCellVideo(c);
+    } else if (it === "pending") {
+      c.root.append(el("div", { class: "hint" }, "…"));
+    }
+  }
+  c.root.className = `cell${center ? " center" : ""}${p ? "" : " blank"}${p?.review ? ` ${p.review}` : ""}`;
+  if (!p) { c.root.removeAttribute("title"); return; }
+  const dur = `${p.duration.toFixed(1)} s`;
+  c.root.querySelector(".nm").textContent = p.name;
+  c.root.querySelector(".score").textContent = center ? dur : `${dur} · ${it.score.toFixed(2)}`;
+  c.root.title = center ? `${p.name} · selected` : `${p.name} · cosine ${it.score.toFixed(3)} · click to center it`;
+}
+
+// A muted preview of the clip's in→out range while the pointer is over its
+// cell, looped from the render loop like the side panel's player.
+function startCellVideo(c) {
+  const p = c.p;
+  if (!p || p.kind === "image" || c.video) return;
+  const v = el("video", { src: `/api/sources/${p.source_id}/media#t=${p.in_t},${p.out_t}`, muted: true, autoplay: true, playsinline: true });
+  v.muted = true;
+  c.video = v;
+  c.root.insertBefore(v, c.root.querySelector(".cap"));
+}
+
+function stopCellVideo(c) {
+  if (!c.video) return;
+  c.video.pause();
+  c.video.removeAttribute("src");
+  c.video.load();
+  c.video.remove();
+  c.video = null;
+}
+
+function stopGridVideos() {
+  for (const c of gridCells ?? []) stopCellVideo(c);
+}
+
+function loopGridVideos() {
+  for (const c of gridCells ?? []) {
+    const v = c.video, p = c.p;
+    if (!v || !p) continue;
+    if (v.currentTime >= p.out_t - 0.5 / (p.fps || 30) ||v.currentTime < p.in_t - 0.5) {
+      v.currentTime = p.in_t;
+      if (v.paused) v.play().catch(() => {});
+    }
+  }
 }
 
 function showSelected(p) {

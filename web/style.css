@@ -199,6 +199,33 @@ main { flex: 1; min-height: 0; position: relative; }
   border-radius: 4px; font-size: 12px; white-space: nowrap; z-index: 2;
 }
 .overlay-status { position: absolute; left: 12px; bottom: 12px; color: var(--muted); font-size: 12px; pointer-events: none; }
+/* Grid mode: the selection and its 8 nearest clips (built in map3d.js). Leaves
+   room at the bottom for #map-help. */
+#map-grid {
+  position: absolute; inset: 8px 8px 34px; display: grid; gap: 6px;
+  grid-template: repeat(3, minmax(0, 1fr)) / repeat(3, minmax(0, 1fr));
+}
+#map-grid[hidden] { display: none; }
+#map-grid .grid-empty { grid-area: 2 / 1 / 3 / 4; align-self: center; text-align: center; }
+#map-grid .cell {
+  position: relative; overflow: hidden; background: #000; border: 2px solid var(--line);
+  border-radius: var(--radius); cursor: pointer; display: grid; place-items: center;
+}
+#map-grid .cell:hover { border-color: var(--accent-2); }
+#map-grid .cell.center { border-color: var(--accent); cursor: default; }
+#map-grid .cell.blank { background: var(--panel); border-color: transparent; cursor: default; }
+#map-grid .cell img, #map-grid .cell video {
+  position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain;
+}
+#map-grid .cell.rejected img, #map-grid .cell.rejected video { opacity: .45; }
+#map-grid .cell .cap {
+  position: absolute; left: 0; right: 0; bottom: 0; display: flex; justify-content: space-between;
+  gap: 6px; padding: 3px 6px; background: #000a; font-size: 11px; pointer-events: none;
+}
+#map-grid .cell .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#map-grid .cell .score { color: var(--muted); flex: none; }
+#map-grid .cell.rejected .nm { color: var(--danger); }
+#map-grid .cell.kept .nm { color: var(--in); }
 .seg { display: flex; }
 .seg button { border-radius: 0; flex: 1; }
 .seg button:first-child { border-radius: var(--radius) 0 0 var(--radius); }

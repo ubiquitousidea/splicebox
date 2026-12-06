@@ -116,6 +116,7 @@
           <div class="seg" id="map-dims">
             <button data-dims="2" class="active">2D</button>
             <button data-dims="3">3D</button>
+            <button data-dims="grid" title="The selected clip in the middle, its 8 nearest clips by CLIP cosine around it">Grid</button>
           </div>
           <button id="map-filters-toggle" aria-controls="map-filters" title="Show / hide the filters">Filters</button>
           <label title="Draw the path → has taken through the reviewed clips"><input type="checkbox" id="map-path-on"> Path</label>
@@ -158,6 +159,7 @@
         </div>
         <div id="map-canvas-wrap">
           <div id="map-tooltip" hidden></div>
+          <div id="map-grid" hidden></div>
           <div id="map-help" class="overlay-status"></div>
         </div>
       </div>
