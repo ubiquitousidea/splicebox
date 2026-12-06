@@ -225,6 +225,7 @@ def _clip_out(c: dict, tags: list[str] | None = None) -> dict:
     c.pop("thumb_path", None)
     c["duration"] = c["out_t"] - c["in_t"]
     c["embedded"] = bool(c["embedded"])
+    c["favorite"] = bool(c["favorite"])
     c["thumb_url"] = f"/api/clips/{c['id']}/thumb.jpg"
     c["tags"] = tags if tags is not None else db.tags_for_clips([c["id"]])[c["id"]]
     return c
@@ -297,7 +298,8 @@ class SplitIn(BaseModel):
 def split_clip(clip_id: int, body: SplitIn):
     """Split a clip at source time `t`: the clip keeps [in, t] and a new clip
     gets [t, out] with the same tags. Both halves come back unreviewed, since
-    the old verdict was about the whole clip."""
+    the old verdict was about the whole clip. A favorite carries over to both,
+    like tags: it is about what the clip shows, not a verdict on its range."""
     clip = db.get_clip(clip_id) or _404("clip")
     src = db.get_source(clip["source_id"])
     if src["kind"] == "image":
@@ -315,6 +317,9 @@ def split_clip(clip_id: int, body: SplitIn):
     tags = db.tags_for_clips([clip_id])[clip_id]
     if tags:
         second["tags"] = db.set_clip_tags(second["id"], tags)
+    if clip["favorite"]:
+        db.set_clip_favorite(second["id"], True)
+        second["favorite"] = True
     return {"first": _clip_out(db.get_clip(clip_id)), "second": second}
 
 
@@ -345,6 +350,18 @@ def put_clip_review(clip_id: int, body: ReviewIn):
     db.get_clip(clip_id) or _404("clip")
     reason = (db.normalize_tags([body.reason]) or [None])[0] if body.reason else None
     db.set_clip_review(clip_id, body.review, reason)
+    return _clip_out(db.get_clip(clip_id))
+
+
+class FavoriteIn(BaseModel):
+    favorite: bool
+
+
+@app.put("/api/clips/{clip_id}/favorite")
+def put_clip_favorite(clip_id: int, body: FavoriteIn):
+    """Favorite (♥) or unfavorite a clip."""
+    db.get_clip(clip_id) or _404("clip")
+    db.set_clip_favorite(clip_id, body.favorite)
     return _clip_out(db.get_clip(clip_id))
 
 

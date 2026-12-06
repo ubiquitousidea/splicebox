@@ -51,7 +51,8 @@ CREATE TABLE IF NOT EXISTS clips (
   created_at TEXT NOT NULL,
   review TEXT,                 -- NULL = unreviewed | kept | rejected (clip map review)
   reject_reason TEXT,          -- only when rejected; NULL = no reason given
-  reviewed_at TEXT             -- first review; orders the map's back/forward history
+  reviewed_at TEXT,            -- first review; orders the map's back/forward history
+  favorite INTEGER NOT NULL DEFAULT 0  -- 1 = favorited (♥); independent of review
 );
 CREATE INDEX IF NOT EXISTS clips_source ON clips(source_id);
 CREATE TABLE IF NOT EXISTS timelines (
@@ -148,6 +149,7 @@ _ADDED_COLUMNS = [
     ("clips", "review", "TEXT"),
     ("clips", "reject_reason", "TEXT"),
     ("clips", "reviewed_at", "TEXT"),
+    ("clips", "favorite", "INTEGER NOT NULL DEFAULT 0"),
 ]
 
 DEFAULT_REJECT_REASONS = ["out of focus", "motion blur", "exposure problem"]
@@ -264,6 +266,7 @@ def sources_missing_capture() -> list[dict]:
 _CLIP_COLS = (
     "c.id, c.source_id, c.name, c.in_t, c.out_t, c.thumb_path, c.created_at,"
     " c.embedding IS NOT NULL AS embedded, c.review, c.reject_reason, c.reviewed_at,"
+    " c.favorite,"
     " s.kind, s.width, s.height, s.fps, s.has_audio, s.file_size AS source_size"
 )
 
@@ -352,6 +355,10 @@ def set_clip_review(clip_id: int, review: str | None, reason: str | None = None)
         " reviewed_at = COALESCE(reviewed_at, ?) WHERE id = ?",
         (review, reason, now(), clip_id),
     )
+
+
+def set_clip_favorite(clip_id: int, favorite: bool) -> None:
+    _exec("UPDATE clips SET favorite = ? WHERE id = ?", (int(favorite), clip_id))
 
 
 def reset_kept() -> int:

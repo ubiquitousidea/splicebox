@@ -23,8 +23,11 @@
 // selection, the rest can be dimmed, and they are listed in the side panel.
 //
 // Filter (the bar above the map): length in seconds as a histogram with
-// min / max handles, tag and review state. Clips that fail it are hidden, and
-// → / ← skip them.
+// min / max handles, tag, review state and favorites only. Clips that fail it
+// are hidden, and → / ← skip them.
+//
+// Favorites: the heart by the selected clip's name (or on a grid cell), or `f`,
+// toggles a clip's favorite. It is independent of review.
 //
 // Preview: space plays / pauses the selected clip, `,` / `.` step one frame
 // and ⇧, / ⇧. one second. Playback loops the clip's in→out range.
@@ -106,6 +109,7 @@ const FILTER_KEY = "splicebox.mapFilter";
 const NO_FILTER = {
   minSec: "", maxSec: "", tag: "",
   unreviewed: true, kept: true, rejected: true,
+  favorites: false,
 };
 let filter = { ...NO_FILTER };
 try {
@@ -242,6 +246,9 @@ export function onKey(e) {
   } else if (e.key === "s" || e.key === "S") {
     e.preventDefault();
     run(splitSelected);
+  } else if (e.key === "f" || e.key === "F") {
+    e.preventDefault();
+    if (selected) run(() => toggleFavorite(selected));
   } else if (/^[1-9]$/.test(e.key) && Number(e.key) <= reasons.length) {
     e.preventDefault();
     run(() => rejectWith(Number(e.key) - 1));
@@ -414,12 +421,16 @@ function initFilter() {
   }
   const tag = $("map-f-tag");
   tag.addEventListener("change", () => { tag.blur(); filter.tag = tag.value; applyFilter(); });
+  const fav = $("map-f-favorites");
+  fav.checked = !!filter.favorites;
+  fav.addEventListener("change", () => { fav.blur(); filter.favorites = fav.checked; applyFilter(); });
   $("map-filter-clear").onclick = () => {
     $("map-filter-clear").blur();
     filter = { ...NO_FILTER };
     for (const id of Object.values(FILTER_INPUTS)) $(id).value = "";
     for (const id of Object.values(FILTER_BOXES)) $(id).checked = true;
     tag.value = "";
+    fav.checked = false;
     applyFilter();
   };
   renderTagOptions();
@@ -440,6 +451,7 @@ function inRange(v, lo, hi) {
 const TESTS = {
   review: (p) => filter[p.review ?? "unreviewed"],
   tag: (p) => !filter.tag || (p.tags ?? []).includes(filter.tag),
+  fav: (p) => !filter.favorites || !!p.favorite,
   len: (p) => { const t = clipSeconds(p); return t == null || inRange(t, filter.minSec, filter.maxSec); },
 };
 
@@ -452,6 +464,7 @@ function activeFilters() {
   let n = 0;
   if (bound(filter.minSec) != null || bound(filter.maxSec) != null) n++;
   if (filter.tag) n++;
+  if (filter.favorites) n++;
   if (Object.keys(FILTER_BOXES).some((k) => !filter[k])) n++;
   return n;
 }
@@ -607,9 +620,10 @@ async function load() {
     }
     if (selected) {
       const p = selected.userData.point;
-      const nameEl = $("map-selected").querySelector(".name");
+      const nameEl = $("map-selected").querySelector(".name > span");
       if (nameEl) nameEl.textContent = p.name;
       renderReviewState(p);
+      renderFavorite(p);
     }
     refresh();
   }
@@ -946,6 +960,29 @@ async function setReview(s, review, reason = null) {
   if (s === selected) renderReviewState(p);
 }
 
+// Favoriting is independent of review. Like setReview, not emitted as "clips".
+async function toggleFavorite(s) {
+  const p = s.userData.point;
+  const out = await api.put(`/api/clips/${p.id}/favorite`, { favorite: !p.favorite });
+  p.favorite = out.favorite;
+  refresh();
+  renderCount();
+  if (s === selected) renderFavorite(p);
+}
+
+// ♥ / ♡ on a heart button, for the side panel and the grid cells.
+function setHeart(btn, on) {
+  btn.textContent = on ? "♥" : "♡";
+  btn.classList.toggle("on", on);
+  btn.setAttribute("aria-pressed", String(on));
+  btn.title = on ? "Unfavorite (f)" : "Favorite (f)";
+}
+
+function renderFavorite(p) {
+  const btn = $("map-selected").querySelector(".name .fav");
+  if (btn) setHeart(btn, !!p.favorite);
+}
+
 function renderProgress() {
   const n = sprites.length;
   const reviewed = sprites.filter((s) => s.userData.point.review != null).length;
@@ -1185,6 +1222,11 @@ function fillCell(c, it, center) {
       c.root.append(
         el("img", { src: `${p.thumb_url}?v=${p.in_t}-${p.out_t}`, alt: "", draggable: false }),
         el("div", { class: "cap" }, el("span", { class: "nm" }), el("span", { class: "score mono" })),
+        el("button", {
+          class: "fav", type: "button",
+          onclick: (e) => { e.stopPropagation(); e.currentTarget.blur(); if (c.s) run(() => toggleFavorite(c.s)); },
+          ondblclick: (e) => e.stopPropagation(),
+        }),
       );
       if (c.root.matches(":hover")) startCellVideo(c);
     } else if (it === "pending") {
@@ -1194,6 +1236,7 @@ function fillCell(c, it, center) {
   c.root.className = `cell${center ? " center" : ""}${p ? "" : " blank"}${p?.review ? ` ${p.review}` : ""}`;
   if (!p) { c.root.removeAttribute("title"); return; }
   const dur = `${p.duration.toFixed(1)} s`;
+  setHeart(c.root.querySelector(".fav"), !!p.favorite);
   c.root.querySelector(".nm").textContent = p.name;
   c.root.querySelector(".score").textContent = center ? dur : `${dur} · ${it.score.toFixed(2)}`;
   c.root.title = center ? `${p.name} · selected` : `${p.name} · cosine ${it.score.toFixed(3)} · click to center it`;
@@ -1248,7 +1291,16 @@ function showSelected(p) {
   panel.replaceChildren(
     media,
     ...(transport ? [transport] : []),
-    el("div", { class: "name" }, p.name),
+    el("div", { class: "name" },
+      el("button", {
+        class: "fav", type: "button",
+        onclick: (e) => {
+          e.currentTarget.blur();
+          const s = spriteFor(p.id);
+          if (s) run(() => toggleFavorite(s));
+        },
+      }),
+      el("span", {}, p.name)),
     el("div", { class: "review-state" }),
     el("div", { class: "hint mono" }, p.kind === "image" ? `still · ${p.duration.toFixed(1)} s`
       : `${fmtTime(p.in_t)} → ${fmtTime(p.out_t)} · ${p.duration.toFixed(2)} s`),
@@ -1281,6 +1333,7 @@ function showSelected(p) {
     }),
   );
   renderReviewState(p);
+  renderFavorite(p);
   renderLabels(p);
 }
 
