@@ -1,7 +1,7 @@
 // A histogram with min / max handles, used by the Filter clips bar for clip
-// length and source size. The value axis is logarithmic because both are
-// heavily skewed: a few long clips or huge files would otherwise squash
-// everything else into the first bins.
+// length in seconds. The value axis is logarithmic because lengths are
+// heavily skewed: a few long clips would otherwise squash everything else
+// into the first bins.
 //
 // The pure helpers at the top have no DOM, so node can test them.
 

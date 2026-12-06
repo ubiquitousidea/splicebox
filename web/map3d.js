@@ -1,23 +1,30 @@
 // Filter clips: every clip as a thumbnail sprite at its t-SNE (or PCA)
 // position in CLIP-embedding space, so clips that look alike sit together.
 // 2D (the default) is a flat map you pan and zoom, with thumbnails that keep
-// their on-screen size so zooming in pulls a crowded cluster apart; 3D orbits.
+// their on-screen size so zooming in pulls a crowded cluster apart; 3D orbits
+// round the layout's mean (the origin). Clicking a clip selects it without
+// moving the view; → / ← pan the 2D map only when the next clip is near the edge.
+// Grid hides the canvas and shows a 3×3 of DOM cells: the selected clip in the
+// middle and its 8 nearest clips by CLIP cosine around it, best ranks on the
+// edges. Clicking a cell recentres on it; hovering plays it. The 2D layout
+// stays loaded underneath, so → still walks it.
 //
 // Review: → steps to the nearest unreviewed clip (marking the one it leaves as
 // kept), ← walks back through the reviewed clips in the order they were first
 // reviewed, `x` rejects / un-rejects and 1–9 reject with a named reason.
 // `s` splits the selected clip at the playhead, so half of it can be rejected.
-// "Nearest" is distance in the layout on screen, so in 2D it is 2D distance.
-// The path → has taken is drawn through the reviewed clips (oldest faintest),
-// with a dashed step to the clip → would pick next.
+// "Nearest" is distance in the layout, so in 2D (and Grid) it is 2D distance.
+// With "Review path" ticked (off by default), the path → has taken is drawn
+// through the reviewed clips (oldest faintest), with a dashed step to the clip
+// → would pick next.
 //
 // Related: selecting a clip asks the server for its nearest clips by true
 // CLIP cosine (not layout distance); they get a ring and a line from the
 // selection, the rest can be dimmed, and they are listed in the side panel.
 //
-// Filter (the bar above the map): length in frames and source file size as
-// histograms with min / max handles, tag and review state. Clips that fail it
-// are hidden, and → / ← skip them.
+// Filter (the bar above the map): length in seconds as a histogram with
+// min / max handles, tag and review state. Clips that fail it are hidden, and
+// → / ← skip them.
 //
 // Preview: space plays / pauses the selected clip, `,` / `.` step one frame
 // and ⇧, / ⇧. one second. Playback loops the clip's in→out range.
@@ -58,7 +65,7 @@ const loader = new THREE.TextureLoader();
 const lineMats = new Set(); // every live LineMaterial, for resolution updates
 
 const DIMS_KEY = "splicebox.mapDims";
-const PATH_KEY = "splicebox.mapPath";
+const PATH_KEY = "splicebox.mapReviewPath";
 const DIM_KEY = "splicebox.mapDim";
 const FILTERS_OPEN_KEY = "splicebox.mapFiltersOpen";
 const NEIGHBORS_KEY = "splicebox.mapNeighbors";
@@ -66,8 +73,11 @@ const store = {
   get(k, d) { try { const v = localStorage.getItem(k); return v == null ? d : v; } catch { return d; } },
   set(k, v) { try { localStorage.setItem(k, String(v)); } catch {} },
 };
+// Grid shows the 2D layout's data as a 3×3 of the selection and its nearest
+// clips, so the layout is still loaded (→ walks it) but the canvas is hidden.
+let grid = store.get(DIMS_KEY, "2") === "grid";
 dims = store.get(DIMS_KEY, "2") === "3" ? 3 : 2;
-let showPath = store.get(PATH_KEY, "1") === "1";
+let showPath = store.get(PATH_KEY, "0") === "1";
 let dimOthers = store.get(DIM_KEY, "1") === "1";
 let neighborN = Math.min(50, Math.max(1, Number(store.get(NEIGHBORS_KEY, "8")) || 8));
 
@@ -78,6 +88,9 @@ try { labelOpts = { ...labelOpts, ...JSON.parse(localStorage.getItem(LABELS_KEY)
 let labelSeq = 0;
 
 // The selected clip's nearest clips by CLIP cosine: { id, list: [{id, score}], pending }.
+// The list always holds NEIGHBOR_FETCH clips, so the grid can skip the ones the
+// filter hides; rings, lines and the side panel use the first neighborN.
+const NEIGHBOR_FETCH = 50;
 let neighbors = { id: null, list: [], pending: false };
 let neighborIds = new Set();
 let neighborSeq = 0;
@@ -88,31 +101,31 @@ let embedPending = 0;   // the status line belongs to the embed poll while > 0
 let busy = false;       // a review request is in flight; drop keys until it lands
 
 // Filter: clips that fail it are hidden, and → skips them. Empty bounds are off.
-// A clip with no frame rate (a still) or no known source size passes that test.
+// A still has no real length, so it passes the length test.
 const FILTER_KEY = "splicebox.mapFilter";
 const NO_FILTER = {
-  minFrames: "", maxFrames: "", minMB: "", maxMB: "", tag: "",
+  minSec: "", maxSec: "", tag: "",
   unreviewed: true, kept: true, rejected: true,
 };
 let filter = { ...NO_FILTER };
 try {
-  filter = { ...filter, ...JSON.parse(localStorage.getItem(FILTER_KEY) || "{}") };
+  // Only keys the bar still has a control for: an old frames or MB bound
+  // would otherwise keep filtering with nothing on screen to clear it.
+  const saved = JSON.parse(localStorage.getItem(FILTER_KEY) || "{}");
+  for (const k in NO_FILTER) if (k in saved) filter[k] = saved[k];
   // Before the filter existed, hiding rejected clips was its own setting.
   if (localStorage.getItem("splicebox.mapShowRejected") === "0" && !localStorage.getItem(FILTER_KEY)) {
     filter.rejected = false;
   }
 } catch {}
-const FILTER_INPUTS = { minFrames: "map-f-min-frames", maxFrames: "map-f-max-frames", minMB: "map-f-min-mb", maxMB: "map-f-max-mb" };
+const FILTER_INPUTS = { minSec: "map-f-min-sec", maxSec: "map-f-max-sec" };
 const FILTER_BOXES = { unreviewed: "map-f-unreviewed", kept: "map-f-kept", rejected: "map-f-rejected" };
 
-// The two histograms. `value` is null for clips the test doesn't apply to.
-const clipFrames = (p) => (p.fps > 0 ? Math.round(p.duration * p.fps) : null);
-const sourceMB = (p) => (p.source_size != null ? p.source_size / 1e6 : null);
+// The histograms. `value` is null for clips the test doesn't apply to.
+const clipSeconds = (p) => (p.kind === "image" ? null : p.duration);
 const HISTS = {
-  frames: { canvas: "map-h-frames", readout: "map-h-frames-readout", min: "minFrames", max: "maxFrames",
-    value: clipFrames, round: (v) => Math.max(1, Math.round(v)), unit: "frames", fmt: (v) => String(v) },
-  size: { canvas: "map-h-size", readout: "map-h-size-readout", min: "minMB", max: "maxMB",
-    value: sourceMB, round: (v) => roundSig(v, 2), unit: "MB", fmt: (v) => String(roundSig(v, 3)) },
+  len: { canvas: "map-h-len", readout: "map-h-len-readout", min: "minSec", max: "maxSec",
+    value: clipSeconds, round: (v) => roundSig(v, 2), unit: "s", fmt: (v) => String(roundSig(v, 3)) },
 };
 
 // Side panel width as a fraction of the view, set by dragging #map-divider.
@@ -147,7 +160,7 @@ export function init() {
   canvas.addEventListener("pointerup", (e) => {
     if (!down || Math.hypot(e.clientX - down.x, e.clientY - down.y) > 4) return;
     const hit = pick(e);
-    if (hit) select(hit);
+    if (hit) select(hit, false); // a click never moves the view
   });
   canvas.addEventListener("dblclick", async (e) => {
     const hit = pick(e);
@@ -158,6 +171,7 @@ export function init() {
   });
 
   initToolbar();
+  applyMode();
   on("clips", () => { if (state.view === "map") load(); });
 
   const labelsBox = $("map-labels-on");
@@ -183,7 +197,8 @@ export function init() {
     neighborN = Number.isFinite(n) ? Math.min(50, Math.max(1, n)) : 8;
     relN.value = String(neighborN);
     store.set(NEIGHBORS_KEY, neighborN);
-    if (selected) loadNeighbors(selected.userData.point);
+    setNeighborIds();
+    refresh();
   });
   relN.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === "Escape") relN.blur(); });
 
@@ -250,12 +265,24 @@ function initToolbar() {
     }
   };
   segs("map-method", "method", method, (m) => { method = m; load(); });
-  segs("map-dims", "dims", dims, (d) => {
-    if (Number(d) === dims) return;
-    dims = Number(d);
-    store.set(DIMS_KEY, dims);
-    setupCamera();
-    load();
+  segs("map-dims", "dims", grid ? "grid" : dims, (d) => {
+    const nextGrid = d === "grid";
+    const nextDims = d === "3" ? 3 : 2;
+    if (nextGrid === grid && nextDims === dims) return;
+    store.set(DIMS_KEY, d);
+    grid = nextGrid;
+    if (nextDims !== dims) {
+      dims = nextDims;
+      setupCamera();
+      applyMode();
+      load();
+    } else {
+      // 2D ↔ grid: the same layout and camera, so only what is drawn changes.
+      applyMode();
+      refresh();
+      renderCount();
+      if (!grid && selected) focusOn(selected);
+    }
   });
 
   const toggle = $("map-filters-toggle");
@@ -300,7 +327,6 @@ function setupCamera() {
       new THREE.LineBasicMaterial({ color: 0x2a2f37 }),
     );
     frame.position.z = -0.5;
-    $("map-help").textContent = "Drag to pan, scroll to zoom. Click a clip to preview it; double-click to add it to the timeline.";
   } else {
     camera = new THREE.PerspectiveCamera(50, 1, 0.1, 200);
     camera.position.set(9, 6, 11);
@@ -309,7 +335,6 @@ function setupCamera() {
       new THREE.EdgesGeometry(new THREE.BoxGeometry(SCALE * 2, SCALE * 2, SCALE * 2)),
       new THREE.LineBasicMaterial({ color: 0x2a2f37 }),
     );
-    $("map-help").textContent = "Drag to orbit, scroll to zoom, right-drag to pan. Click a clip to preview it; double-click to add it to the timeline.";
   }
   controls.enableDamping = true;
   controls.dampingFactor = 0.1;
@@ -317,6 +342,24 @@ function setupCamera() {
   scene.add(frame);
   lastZoom = camera.zoom;
   resize();
+}
+
+const HELP = {
+  2: "Drag to pan, scroll to zoom. Click a clip to preview it; double-click to add it to the timeline.",
+  3: "Drag to orbit round the middle of the layout, scroll to zoom, right-drag to pan. Click a clip to preview it; double-click to add it to the timeline.",
+  grid: "Click a clip to center it, hover to play it; double-click to add it to the timeline.",
+};
+
+// Canvas or grid, and the toolbar controls that only mean something on the canvas.
+// The grid ranks by CLIP cosine, so t-SNE / PCA don't apply to it.
+function applyMode() {
+  renderer.domElement.style.display = grid ? "none" : "";
+  $("map-grid").hidden = !grid;
+  $("map-method").hidden = grid;
+  for (const id of ["map-path-on", "map-dim-on"]) $(id).disabled = grid;
+  $("map-help").textContent = HELP[grid ? "grid" : dims];
+  setHover(null);
+  if (!grid) stopGridVideos();
 }
 
 // 2D thumbnails keep their on-screen size, so a zoom refits every sprite.
@@ -331,10 +374,11 @@ function spriteSize() {
   return dims === 2 ? SPRITE_2D / camera.zoom : SPRITE;
 }
 
-// Bring a sprite into view. 3D orbits around it, as before; 2D pans only when
-// it is near the edge, so the path stays readable while stepping with →.
+// Bring a sprite into view while stepping with → / ←. 2D pans only when it is
+// near the edge, so the path stays readable. 3D leaves the orbit centre at the
+// layout's mean (the origin): the user turns the view, not the selection.
 function focusOn(s) {
-  if (dims === 3) { controls.target.copy(s.position); return; }
+  if (dims === 3) return;
   const ndc = s.position.clone().project(camera);
   if (Math.abs(ndc.x) < 0.75 && Math.abs(ndc.y) < 0.75) return;
   const d = new THREE.Vector3(s.position.x - controls.target.x, s.position.y - controls.target.y, 0);
@@ -396,8 +440,7 @@ function inRange(v, lo, hi) {
 const TESTS = {
   review: (p) => filter[p.review ?? "unreviewed"],
   tag: (p) => !filter.tag || (p.tags ?? []).includes(filter.tag),
-  frames: (p) => { const f = clipFrames(p); return f == null || inRange(f, filter.minFrames, filter.maxFrames); },
-  size: (p) => { const mb = sourceMB(p); return mb == null || inRange(mb, filter.minMB, filter.maxMB); },
+  len: (p) => { const t = clipSeconds(p); return t == null || inRange(t, filter.minSec, filter.maxSec); },
 };
 
 function passes(p, except = null) {
@@ -407,8 +450,7 @@ function passes(p, except = null) {
 
 function activeFilters() {
   let n = 0;
-  if (bound(filter.minFrames) != null || bound(filter.maxFrames) != null) n++;
-  if (bound(filter.minMB) != null || bound(filter.maxMB) != null) n++;
+  if (bound(filter.minSec) != null || bound(filter.maxSec) != null) n++;
   if (filter.tag) n++;
   if (Object.keys(FILTER_BOXES).some((k) => !filter[k])) n++;
   return n;
@@ -511,7 +553,8 @@ export function show() {
   const loop = () => {
     if (!running) return;
     controls.update();
-    renderer.render(scene, camera);
+    if (grid) loopGridVideos();
+    else renderer.render(scene, camera);
     updateTransport();
     raf = requestAnimationFrame(loop);
   };
@@ -524,6 +567,7 @@ export function hide() {
   clearTimeout(statusTimer);
   const v = $("map-selected").querySelector("video");
   v?.pause();
+  stopGridVideos();
 }
 
 function resize() {
@@ -584,9 +628,7 @@ async function load() {
 function renderCount() {
   if (embedPending || !sprites.length) return;
   const shown = sprites.filter((s) => s.visible).length;
-  const hidden = sprites.length - shown;
-  $("map-status").textContent = (hidden ? `${shown} of ${sprites.length} clips shown` : `${shown} clip${shown === 1 ? "" : "s"}`)
-    + ` · ${dims}D ${method === "tsne" ? "t-SNE" : "PCA"} of CLIP embeddings`;
+  $("map-status").textContent = `${shown} of ${sprites.length} shown`;
 }
 
 async function pollEmbedding(pending) {
@@ -675,6 +717,7 @@ function refresh() {
   renderOverlay();
   drawHists();
   renderRelated();
+  renderGrid();
 }
 
 function focusing() {
@@ -745,8 +788,9 @@ function renderOverlay() {
   if (neighbors.id !== selected.userData.point.id) return;
 
   const positions = [], colors = [];
-  const n = neighbors.list.length;
-  neighbors.list.forEach((nb, i) => {
+  const list = related();
+  const n = list.length;
+  list.forEach((nb, i) => {
     const s = spriteFor(nb.id);
     if (!s || !s.visible) return;
     ring(s, ACCENT_2);
@@ -1014,7 +1058,7 @@ async function loadNeighbors(p, quiet = false) {
   }
   let data;
   try {
-    data = await api.get(`/api/clips/${p.id}/neighbors?n=${neighborN}`);
+    data = await api.get(`/api/clips/${p.id}/neighbors?n=${NEIGHBOR_FETCH}`);
   } catch (err) {
     if (seq === neighborSeq) $("map-related").replaceChildren(el("div", { class: "hint" }, `Related clips failed: ${err.message}`));
     return;
@@ -1030,8 +1074,18 @@ async function loadNeighbors(p, quiet = false) {
     return;
   }
   neighbors = { id: p.id, list: data.neighbors, pending: false };
-  neighborIds = new Set(data.neighbors.map((n) => n.id));
+  setNeighborIds();
   refresh();
+}
+
+// The first neighborN of the fetched neighbours: the ones with rings, lines
+// and a place in the side panel.
+function related() {
+  return neighbors.list.slice(0, neighborN);
+}
+
+function setNeighborIds() {
+  neighborIds = new Set(related().map((n) => n.id));
 }
 
 function renderRelated() {
@@ -1043,18 +1097,141 @@ function renderRelated() {
     return;
   }
   if (!neighbors.list.length) { box.replaceChildren(el("div", { class: "hint" }, "No other embedded clips.")); return; }
-  box.replaceChildren(...neighbors.list.map((nb) => {
+  box.replaceChildren(...related().map((nb) => {
     const s = spriteFor(nb.id);
     if (!s) return null; // embedded since the map loaded
     const p = s.userData.point;
     return el("div", {
       class: `rel${s.visible ? "" : " hidden"}${p.review ? ` ${p.review}` : ""}`,
       title: s.visible ? `${p.name} · ${p.duration.toFixed(1)} s · cosine ${nb.score.toFixed(3)}` : `${p.name} (hidden by the filter)`,
-      onclick: () => { if (s.visible) select(s); },
+      onclick: () => { if (s.visible) select(s, false); },
     },
     el("img", { src: `${p.thumb_url}?v=${p.in_t}-${p.out_t}`, alt: "", loading: "lazy" }),
     el("div", { class: "meta" }, el("span", { class: "nm" }, p.name), el("span", { class: "score mono" }, nb.score.toFixed(2))));
   }));
+}
+
+// ---------- grid ----------
+
+// The selection in the middle cell and its GRID_N nearest clips by CLIP
+// cosine around it, skipping clips the filter hides. Cells are row-major 0–8
+// with the selection in 4: ranks 1–4 take the edges (top, right, bottom,
+// left), 5–8 the corners (top-right, then clockwise).
+const GRID_N = 8;
+const SLOTS = [1, 5, 7, 3, 2, 8, 6, 0];
+let gridCells = null;   // 9 × { root, key, s, p, video }, kept while a clip is selected
+let gridClicked = null; // the point a click picked, so a double-click adds that one
+                        // even though the first click has already recentred the grid
+
+function renderGrid() {
+  if (!grid) return;
+  const box = $("map-grid");
+  if (!selected) {
+    stopGridVideos();
+    gridCells = null;
+    box.replaceChildren(el("div", { class: "hint grid-empty" },
+      "No clip selected. Press ", el("kbd", {}, "→"), " for the nearest unreviewed clip, or pick one in 2D."));
+    return;
+  }
+  if (!gridCells) {
+    gridCells = Array.from({ length: 9 }, () => gridCell());
+    box.replaceChildren(...gridCells.map((c) => c.root));
+  }
+  const items = Array(9).fill(null);
+  items[4] = { s: selected, score: null };
+  if (neighbors.id === selected.userData.point.id && !neighbors.pending) {
+    let k = 0;
+    for (const nb of neighbors.list) {
+      if (k === GRID_N) break;
+      const s = spriteFor(nb.id);
+      if (s?.visible) items[SLOTS[k++]] = { s, score: nb.score };
+    }
+  } else {
+    for (const i of SLOTS) items[i] = "pending";
+  }
+  items.forEach((it, i) => fillCell(gridCells[i], it, i === 4));
+}
+
+function gridCell() {
+  const c = { root: el("div", { class: "cell blank" }), key: null, s: null, p: null, video: null };
+  c.root.addEventListener("click", (e) => {
+    if (e.detail > 1 || !c.s) return;
+    gridClicked = c.p;
+    if (c.s !== selected) select(c.s);
+  });
+  c.root.addEventListener("dblclick", async () => {
+    const p = gridClicked;
+    if (!p) return;
+    await addClipToTimeline(p.id);
+    toast(`Added “${p.name}” to the timeline`);
+  });
+  c.root.addEventListener("pointerenter", () => startCellVideo(c));
+  c.root.addEventListener("pointerleave", () => stopCellVideo(c));
+  return c;
+}
+
+// Rebuilt only when the cell's clip (or its range, after a split) changes, so
+// a hover video keeps playing through review and filter refreshes.
+function fillCell(c, it, center) {
+  const p = it && it !== "pending" ? it.s.userData.point : null;
+  const key = p ? `${p.id}:${p.in_t}-${p.out_t}` : String(it);
+  c.s = p ? it.s : null;
+  c.p = p;
+  if (c.key !== key) {
+    c.key = key;
+    stopCellVideo(c);
+    c.root.replaceChildren();
+    if (p) {
+      c.root.append(
+        el("img", { src: `${p.thumb_url}?v=${p.in_t}-${p.out_t}`, alt: "", draggable: false }),
+        el("div", { class: "cap" }, el("span", { class: "nm" }), el("span", { class: "score mono" })),
+      );
+      if (c.root.matches(":hover")) startCellVideo(c);
+    } else if (it === "pending") {
+      c.root.append(el("div", { class: "hint" }, "…"));
+    }
+  }
+  c.root.className = `cell${center ? " center" : ""}${p ? "" : " blank"}${p?.review ? ` ${p.review}` : ""}`;
+  if (!p) { c.root.removeAttribute("title"); return; }
+  const dur = `${p.duration.toFixed(1)} s`;
+  c.root.querySelector(".nm").textContent = p.name;
+  c.root.querySelector(".score").textContent = center ? dur : `${dur} · ${it.score.toFixed(2)}`;
+  c.root.title = center ? `${p.name} · selected` : `${p.name} · cosine ${it.score.toFixed(3)} · click to center it`;
+}
+
+// A muted preview of the clip's in→out range while the pointer is over its
+// cell, looped from the render loop like the side panel's player.
+function startCellVideo(c) {
+  const p = c.p;
+  if (!p || p.kind === "image" || c.video) return;
+  const v = el("video", { src: `/api/sources/${p.source_id}/media#t=${p.in_t},${p.out_t}`, muted: true, autoplay: true, playsinline: true });
+  v.muted = true;
+  c.video = v;
+  c.root.insertBefore(v, c.root.querySelector(".cap"));
+}
+
+function stopCellVideo(c) {
+  if (!c.video) return;
+  c.video.pause();
+  c.video.removeAttribute("src");
+  c.video.load();
+  c.video.remove();
+  c.video = null;
+}
+
+function stopGridVideos() {
+  for (const c of gridCells ?? []) stopCellVideo(c);
+}
+
+function loopGridVideos() {
+  for (const c of gridCells ?? []) {
+    const v = c.video, p = c.p;
+    if (!v || !p) continue;
+    if (v.currentTime >= p.out_t - 0.5 / (p.fps || 30) ||v.currentTime < p.in_t - 0.5) {
+      v.currentTime = p.in_t;
+      if (v.paused) v.play().catch(() => {});
+    }
+  }
 }
 
 function showSelected(p) {

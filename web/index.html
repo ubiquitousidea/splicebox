@@ -116,31 +116,31 @@
           <div class="seg" id="map-dims">
             <button data-dims="2" class="active">2D</button>
             <button data-dims="3">3D</button>
+            <button data-dims="grid" title="The selected clip in the middle, its 8 nearest clips by CLIP cosine around it">Grid</button>
           </div>
           <button id="map-filters-toggle" aria-controls="map-filters" title="Show / hide the filters">Filters</button>
-          <label title="Draw the path → has taken through the reviewed clips"><input type="checkbox" id="map-path-on"> Path</label>
+          <label title="Draw the path → has taken through the reviewed clips"><input type="checkbox" id="map-path-on"> Review path</label>
           <label title="Fade every clip except the selected one and its nearest neighbours"><input type="checkbox" id="map-dim-on"> Dim others</label>
           <span id="map-status" class="hint"></span>
+          <div class="help-tip" tabindex="0" aria-label="Mouse and keyboard help">?
+            <div class="help-pop" role="tooltip">
+              <p id="map-help"></p>
+              <p class="keys"><kbd>→</kbd> next nearby unreviewed · <kbd>←</kbd> back<br>
+                <kbd>x</kbd> reject / un-reject · <kbd>1</kbd>–<kbd>9</kbd> reject with reason<br>
+                <kbd>s</kbd> split at playhead · <kbd>space</kbd> play<br>
+                <kbd>,</kbd><kbd>.</kbd> frame · <kbd>⇧</kbd>+<kbd>,</kbd><kbd>.</kbd> 1 s</p>
+            </div>
+          </div>
         </div>
         <div id="map-filters" hidden>
           <div class="hist-card">
-            <div class="hist-head"><span>Length</span><span id="map-h-frames-readout" class="mono"></span></div>
-            <canvas id="map-h-frames" title="Drag the handles to set the shortest and longest clip shown"></canvas>
+            <div class="hist-head"><span>Length</span><span id="map-h-len-readout" class="mono"></span></div>
+            <canvas id="map-h-len" title="Drag the handles to set the shortest and longest clip shown"></canvas>
             <div class="hist-inputs">
-              <input type="number" id="map-f-min-frames" min="0" step="1" placeholder="min" aria-label="Minimum length in frames">
+              <input type="number" id="map-f-min-sec" min="0" step="any" placeholder="min" aria-label="Minimum length in seconds">
               –
-              <input type="number" id="map-f-max-frames" min="0" step="1" placeholder="max" aria-label="Maximum length in frames">
-              frames
-            </div>
-          </div>
-          <div class="hist-card">
-            <div class="hist-head"><span>Source size</span><span id="map-h-size-readout" class="mono"></span></div>
-            <canvas id="map-h-size" title="Drag the handles to set the smallest and largest source file shown"></canvas>
-            <div class="hist-inputs">
-              <input type="number" id="map-f-min-mb" min="0" step="any" placeholder="min" aria-label="Minimum source file size in MB">
-              –
-              <input type="number" id="map-f-max-mb" min="0" step="any" placeholder="max" aria-label="Maximum source file size in MB">
-              MB
+              <input type="number" id="map-f-max-sec" min="0" step="any" placeholder="max" aria-label="Maximum length in seconds">
+              s
             </div>
           </div>
           <div class="hist-card filter-misc">
@@ -158,7 +158,7 @@
         </div>
         <div id="map-canvas-wrap">
           <div id="map-tooltip" hidden></div>
-          <div id="map-help" class="overlay-status"></div>
+          <div id="map-grid" hidden></div>
         </div>
       </div>
       <div id="map-divider" role="separator" aria-orientation="vertical"
@@ -172,10 +172,6 @@
           </div>
           <div id="map-review-progress" class="hint mono"></div>
           <div id="map-reasons"></div>
-          <p class="keys"><kbd>→</kbd> next nearby unreviewed · <kbd>←</kbd> back ·
-            <kbd>x</kbd> reject / un-reject · <kbd>1</kbd>–<kbd>9</kbd> reject with reason ·
-            <kbd>s</kbd> split at playhead<br>
-            <kbd>space</kbd> play · <kbd>,</kbd><kbd>.</kbd> frame · <kbd>⇧</kbd>+<kbd>,</kbd><kbd>.</kbd> 1 s</p>
         </div>
         <div>
           <div class="side-head">

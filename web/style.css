@@ -170,13 +170,30 @@ main { flex: 1; min-height: 0; position: relative; }
 #map-filters-toggle { padding: 3px 10px; }
 #map-filters-toggle.filtering { border-color: var(--accent-2); color: #a9d4f7; }
 #map-toolbar > #map-status { margin-left: auto; flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+#map-method[hidden] { display: none; }
+/* The map's mouse and keyboard help: a "?" badge that opens on hover or focus. */
+.help-tip {
+  position: relative; z-index: 5; width: 20px; height: 20px; border-radius: 50%;
+  display: grid; place-items: center; cursor: help; user-select: none;
+  border: 1px solid var(--line); color: var(--muted); font-size: 12px; font-weight: 600;
+}
+.help-tip:hover, .help-tip:focus-within { color: var(--text); border-color: var(--muted); }
+.help-pop {
+  display: none; position: absolute; top: calc(100% + 6px); right: 0; width: 320px;
+  padding: 8px 10px; background: var(--panel-2); border: 1px solid var(--line); border-radius: var(--radius);
+  box-shadow: 0 6px 20px #0008; white-space: normal; font-weight: normal; cursor: default;
+}
+.help-tip:hover .help-pop, .help-tip:focus-within .help-pop { display: block; }
+.help-pop p { margin: 0; color: var(--muted); font-size: 12px; line-height: 1.8; }
+.help-pop p + p { margin-top: 6px; }
 #map-filters {
-  flex: none; display: flex; flex-wrap: wrap; gap: 10px; padding: 10px 12px;
+  flex: none; display: flex; gap: 10px; padding: 10px 12px;
   background: var(--panel); border-bottom: 1px solid var(--line);
 }
 #map-filters[hidden] { display: none; }
+/* One row: the length histogram takes whatever the review / tag card leaves. */
 .hist-card {
-  flex: 1 1 200px; max-width: 440px; display: flex; flex-direction: column; gap: 5px;
+  flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; gap: 5px;
   background: var(--panel-2); border-radius: var(--radius); padding: 8px;
 }
 .hist-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; font-size: 12px; color: var(--muted); }
@@ -187,7 +204,7 @@ main { flex: 1; min-height: 0; position: relative; }
 }
 .hist-inputs { display: flex; gap: 6px; align-items: center; font-size: 12px; color: var(--muted); }
 .hist-inputs input { width: 84px; padding: 2px 6px; }
-.filter-misc { flex: 0 1 190px; gap: 6px; font-size: 13px; color: var(--muted); }
+.filter-misc { flex: 0 0 190px; gap: 6px; font-size: 13px; color: var(--muted); }
 .filter-misc .map-filter-review { gap: 2px 10px; }
 .filter-misc > label { display: flex; gap: 6px; align-items: center; }
 .filter-misc select { flex: 1; min-width: 0; padding: 3px 6px; }
@@ -198,7 +215,32 @@ main { flex: 1; min-height: 0; position: relative; }
   position: absolute; pointer-events: none; background: #000c; padding: 4px 8px;
   border-radius: 4px; font-size: 12px; white-space: nowrap; z-index: 2;
 }
-.overlay-status { position: absolute; left: 12px; bottom: 12px; color: var(--muted); font-size: 12px; pointer-events: none; }
+/* Grid mode: the selection and its 8 nearest clips (built in map3d.js). */
+#map-grid {
+  position: absolute; inset: 8px; display: grid; gap: 6px;
+  grid-template: repeat(3, minmax(0, 1fr)) / repeat(3, minmax(0, 1fr));
+}
+#map-grid[hidden] { display: none; }
+#map-grid .grid-empty { grid-area: 2 / 1 / 3 / 4; align-self: center; text-align: center; }
+#map-grid .cell {
+  position: relative; overflow: hidden; background: #000; border: 2px solid var(--line);
+  border-radius: var(--radius); cursor: pointer; display: grid; place-items: center;
+}
+#map-grid .cell:hover { border-color: var(--accent-2); }
+#map-grid .cell.center { border-color: var(--accent); cursor: default; }
+#map-grid .cell.blank { background: var(--panel); border-color: transparent; cursor: default; }
+#map-grid .cell img, #map-grid .cell video {
+  position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain;
+}
+#map-grid .cell.rejected img, #map-grid .cell.rejected video { opacity: .45; }
+#map-grid .cell .cap {
+  position: absolute; left: 0; right: 0; bottom: 0; display: flex; justify-content: space-between;
+  gap: 6px; padding: 3px 6px; background: #000a; font-size: 11px; pointer-events: none;
+}
+#map-grid .cell .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#map-grid .cell .score { color: var(--muted); flex: none; }
+#map-grid .cell.rejected .nm { color: var(--danger); }
+#map-grid .cell.kept .nm { color: var(--in); }
 .seg { display: flex; }
 .seg button { border-radius: 0; flex: 1; }
 .seg button:first-child { border-radius: var(--radius) 0 0 var(--radius); }
@@ -360,7 +402,6 @@ body.col-resizing { cursor: col-resize; user-select: none; }
 .reason .x { color: var(--muted); padding: 0 2px; }
 .reason .x:hover { color: var(--text); }
 .reason-input { width: 96px; padding: 1px 6px; font-size: 12px; border-radius: 10px; }
-#map-review .keys { margin: 8px 0 0; line-height: 1.8; }
 #map-selected .review-state { font-size: 12px; margin-bottom: 2px; }
 #map-selected .review-state.rejected { color: var(--danger); font-weight: 600; }
 #map-selected .review-state.kept { color: var(--in); }
