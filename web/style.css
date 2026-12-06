@@ -241,6 +241,11 @@ main { flex: 1; min-height: 0; position: relative; }
 #map-grid .cell .score { color: var(--muted); flex: none; }
 #map-grid .cell.rejected .nm { color: var(--danger); }
 #map-grid .cell.kept .nm { color: var(--in); }
+#map-grid .cell .fav {
+  position: absolute; top: 4px; right: 4px; padding: 2px 5px; border-radius: 4px;
+  background: #000a; opacity: 0; transition: opacity .1s;
+}
+#map-grid .cell:hover .fav, #map-grid .cell .fav.on { opacity: 1; }
 .seg { display: flex; }
 .seg button { border-radius: 0; flex: 1; }
 .seg button:first-child { border-radius: var(--radius) 0 0 var(--radius); }
@@ -265,7 +270,16 @@ body.col-resizing { cursor: col-resize; user-select: none; }
   position: absolute; top: 0; bottom: 0; width: 2px; margin-left: -1px;
   background: #fff; pointer-events: none;
 }
-#map-selected .name { font-weight: 600; margin: 6px 0 2px; }
+#map-selected .name { font-weight: 600; margin: 6px 0 2px; display: flex; align-items: center; gap: 6px; }
+#map-selected .name > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* Favorite heart: ♡ muted when off, ♥ red when on. */
+button.fav {
+  flex: none; padding: 0 2px; border: none; background: none; color: var(--muted);
+  font-size: 18px; line-height: 1; cursor: pointer;
+}
+button.fav:hover { color: var(--text); background: none; }
+button.fav.on, button.fav.on:hover { color: var(--danger); }
+.map-filter-fav .heart { color: var(--danger); }
 #map-selected.empty { padding: 12px; text-align: left; }
 #map-selected .tags { margin-top: 8px; }
 .map-labels-opts label { display: flex; gap: 6px; align-items: center; color: var(--muted); }

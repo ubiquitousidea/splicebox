@@ -1,4 +1,4 @@
-"""Filter clips review: kept / rejected state per clip, rejection reasons, splitting, and what the filter reads."""
+"""Filter clips review: kept / rejected state per clip, rejection reasons, favorites, splitting, and what the filter reads."""
 
 import pytest
 from PIL import Image
@@ -74,6 +74,26 @@ def test_review_validation(client, image_clip):
     assert client.put(f"/api/clips/{image_clip['id']}/review", json=long).status_code == 422
 
 
+def test_favorite_round_trip(client, image_clip):
+    cid = image_clip["id"]
+    assert image_clip["favorite"] is False
+
+    r = client.put(f"/api/clips/{cid}/favorite", json={"favorite": True}).json()
+    assert r["favorite"] is True
+    assert client.get(f"/api/clips?source_id={image_clip['source_id']}").json()[0]["favorite"] is True
+
+    # Independent of review: reviewing (or resetting reviews) leaves it alone.
+    client.put(f"/api/clips/{cid}/review", json={"review": "rejected"})
+    client.put(f"/api/clips/{cid}/review", json={"review": None})
+    assert db.get_clip(cid)["favorite"] == 1
+
+    r = client.put(f"/api/clips/{cid}/favorite", json={"favorite": False}).json()
+    assert r["favorite"] is False
+
+    assert client.put("/api/clips/999999/favorite", json={"favorite": True}).status_code == 404
+    assert client.put(f"/api/clips/{cid}/favorite", json={}).status_code == 422
+
+
 def test_reset_clears_kept_only(client, image_clip, tmp_path):
     p = tmp_path / "other.png"
     Image.new("RGB", (64, 48), (10, 200, 80)).save(p)
@@ -103,6 +123,7 @@ def test_split_clip(client, image_clip, tmp_path):
         cid = clip["id"]
         client.put(f"/api/clips/{cid}/tags", json={"tags": ["beach"]})
         client.put(f"/api/clips/{cid}/review", json={"review": "rejected", "reason": "boring"})
+        client.put(f"/api/clips/{cid}/favorite", json={"favorite": True})
 
         # Each half must keep at least one frame (1/30 s here).
         for t in (0.5, 0.51, 2.49, 2.5, 3.0, -1.0):
@@ -116,8 +137,10 @@ def test_split_clip(client, image_clip, tmp_path):
         for half in (first, second):
             assert half["review"] is None and half["reject_reason"] is None and half["reviewed_at"] is None
             assert half["tags"] == ["beach"] and not half["embedded"]
+            assert half["favorite"] is True
         listed = client.get(f"/api/clips?source_id={src['id']}").json()
         assert [(c["in_t"], c["out_t"]) for c in listed] == [(0.5, 1.25), (1.25, 2.5)]
+        assert all(c["favorite"] for c in listed)
         assert client.get(f"/api/clips/{second['id']}/thumb.jpg").status_code == 200
     finally:
         client.delete(f"/api/sources/{src['id']}")

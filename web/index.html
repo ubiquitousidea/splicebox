@@ -127,6 +127,7 @@
               <p id="map-help"></p>
               <p class="keys"><kbd>→</kbd> next nearby unreviewed · <kbd>←</kbd> back<br>
                 <kbd>x</kbd> reject / un-reject · <kbd>1</kbd>–<kbd>9</kbd> reject with reason<br>
+                <kbd>f</kbd> favorite / unfavorite<br>
                 <kbd>s</kbd> split at playhead · <kbd>space</kbd> play<br>
                 <kbd>,</kbd><kbd>.</kbd> frame · <kbd>⇧</kbd>+<kbd>,</kbd><kbd>.</kbd> 1 s</p>
             </div>
@@ -153,6 +154,9 @@
               <label><input type="checkbox" id="map-f-kept"> kept</label>
               <label><input type="checkbox" id="map-f-rejected"> rejected</label>
             </div>
+            <label class="map-filter-fav" title="Show only clips marked with the heart">
+              <input type="checkbox" id="map-f-favorites"> <span class="heart">♥</span> favorites only
+            </label>
             <div><button id="map-filter-clear" title="Show every clip again">Clear filters</button></div>
           </div>
         </div>
