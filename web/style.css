@@ -170,6 +170,22 @@ main { flex: 1; min-height: 0; position: relative; }
 #map-filters-toggle { padding: 3px 10px; }
 #map-filters-toggle.filtering { border-color: var(--accent-2); color: #a9d4f7; }
 #map-toolbar > #map-status { margin-left: auto; flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+#map-method[hidden] { display: none; }
+/* The map's mouse and keyboard help: a "?" badge that opens on hover or focus. */
+.help-tip {
+  position: relative; z-index: 5; width: 20px; height: 20px; border-radius: 50%;
+  display: grid; place-items: center; cursor: help; user-select: none;
+  border: 1px solid var(--line); color: var(--muted); font-size: 12px; font-weight: 600;
+}
+.help-tip:hover, .help-tip:focus-within { color: var(--text); border-color: var(--muted); }
+.help-pop {
+  display: none; position: absolute; top: calc(100% + 6px); right: 0; width: 320px;
+  padding: 8px 10px; background: var(--panel-2); border: 1px solid var(--line); border-radius: var(--radius);
+  box-shadow: 0 6px 20px #0008; white-space: normal; font-weight: normal; cursor: default;
+}
+.help-tip:hover .help-pop, .help-tip:focus-within .help-pop { display: block; }
+.help-pop p { margin: 0; color: var(--muted); font-size: 12px; line-height: 1.8; }
+.help-pop p + p { margin-top: 6px; }
 #map-filters {
   flex: none; display: flex; flex-wrap: wrap; gap: 10px; padding: 10px 12px;
   background: var(--panel); border-bottom: 1px solid var(--line);
@@ -198,11 +214,9 @@ main { flex: 1; min-height: 0; position: relative; }
   position: absolute; pointer-events: none; background: #000c; padding: 4px 8px;
   border-radius: 4px; font-size: 12px; white-space: nowrap; z-index: 2;
 }
-.overlay-status { position: absolute; left: 12px; bottom: 12px; color: var(--muted); font-size: 12px; pointer-events: none; }
-/* Grid mode: the selection and its 8 nearest clips (built in map3d.js). Leaves
-   room at the bottom for #map-help. */
+/* Grid mode: the selection and its 8 nearest clips (built in map3d.js). */
 #map-grid {
-  position: absolute; inset: 8px 8px 34px; display: grid; gap: 6px;
+  position: absolute; inset: 8px; display: grid; gap: 6px;
   grid-template: repeat(3, minmax(0, 1fr)) / repeat(3, minmax(0, 1fr));
 }
 #map-grid[hidden] { display: none; }
@@ -387,7 +401,6 @@ body.col-resizing { cursor: col-resize; user-select: none; }
 .reason .x { color: var(--muted); padding: 0 2px; }
 .reason .x:hover { color: var(--text); }
 .reason-input { width: 96px; padding: 1px 6px; font-size: 12px; border-radius: 10px; }
-#map-review .keys { margin: 8px 0 0; line-height: 1.8; }
 #map-selected .review-state { font-size: 12px; margin-bottom: 2px; }
 #map-selected .review-state.rejected { color: var(--danger); font-weight: 600; }
 #map-selected .review-state.kept { color: var(--in); }

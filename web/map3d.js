@@ -1,7 +1,9 @@
 // Filter clips: every clip as a thumbnail sprite at its t-SNE (or PCA)
 // position in CLIP-embedding space, so clips that look alike sit together.
 // 2D (the default) is a flat map you pan and zoom, with thumbnails that keep
-// their on-screen size so zooming in pulls a crowded cluster apart; 3D orbits.
+// their on-screen size so zooming in pulls a crowded cluster apart; 3D orbits
+// round the layout's mean (the origin). Clicking a clip selects it without
+// moving the view; → / ← pan the 2D map only when the next clip is near the edge.
 // Grid hides the canvas and shows a 3×3 of DOM cells: the selected clip in the
 // middle and its 8 nearest clips by CLIP cosine around it, best ranks on the
 // edges. Clicking a cell recentres on it; hovering plays it. The 2D layout
@@ -12,16 +14,17 @@
 // reviewed, `x` rejects / un-rejects and 1–9 reject with a named reason.
 // `s` splits the selected clip at the playhead, so half of it can be rejected.
 // "Nearest" is distance in the layout, so in 2D (and Grid) it is 2D distance.
-// The path → has taken is drawn through the reviewed clips (oldest faintest),
-// with a dashed step to the clip → would pick next.
+// With "Review path" ticked (off by default), the path → has taken is drawn
+// through the reviewed clips (oldest faintest), with a dashed step to the clip
+// → would pick next.
 //
 // Related: selecting a clip asks the server for its nearest clips by true
 // CLIP cosine (not layout distance); they get a ring and a line from the
 // selection, the rest can be dimmed, and they are listed in the side panel.
 //
-// Filter (the bar above the map): length in frames and source file size as
-// histograms with min / max handles, tag and review state. Clips that fail it
-// are hidden, and → / ← skip them.
+// Filter (the bar above the map): length in seconds as a histogram with
+// min / max handles, tag and review state. Clips that fail it are hidden, and
+// → / ← skip them.
 //
 // Preview: space plays / pauses the selected clip, `,` / `.` step one frame
 // and ⇧, / ⇧. one second. Playback loops the clip's in→out range.
@@ -62,7 +65,7 @@ const loader = new THREE.TextureLoader();
 const lineMats = new Set(); // every live LineMaterial, for resolution updates
 
 const DIMS_KEY = "splicebox.mapDims";
-const PATH_KEY = "splicebox.mapPath";
+const PATH_KEY = "splicebox.mapReviewPath";
 const DIM_KEY = "splicebox.mapDim";
 const FILTERS_OPEN_KEY = "splicebox.mapFiltersOpen";
 const NEIGHBORS_KEY = "splicebox.mapNeighbors";
@@ -74,7 +77,7 @@ const store = {
 // clips, so the layout is still loaded (→ walks it) but the canvas is hidden.
 let grid = store.get(DIMS_KEY, "2") === "grid";
 dims = store.get(DIMS_KEY, "2") === "3" ? 3 : 2;
-let showPath = store.get(PATH_KEY, "1") === "1";
+let showPath = store.get(PATH_KEY, "0") === "1";
 let dimOthers = store.get(DIM_KEY, "1") === "1";
 let neighborN = Math.min(50, Math.max(1, Number(store.get(NEIGHBORS_KEY, "8")) || 8));
 
@@ -98,31 +101,31 @@ let embedPending = 0;   // the status line belongs to the embed poll while > 0
 let busy = false;       // a review request is in flight; drop keys until it lands
 
 // Filter: clips that fail it are hidden, and → skips them. Empty bounds are off.
-// A clip with no frame rate (a still) or no known source size passes that test.
+// A still has no real length, so it passes the length test.
 const FILTER_KEY = "splicebox.mapFilter";
 const NO_FILTER = {
-  minFrames: "", maxFrames: "", minMB: "", maxMB: "", tag: "",
+  minSec: "", maxSec: "", tag: "",
   unreviewed: true, kept: true, rejected: true,
 };
 let filter = { ...NO_FILTER };
 try {
-  filter = { ...filter, ...JSON.parse(localStorage.getItem(FILTER_KEY) || "{}") };
+  // Only keys the bar still has a control for: an old frames or MB bound
+  // would otherwise keep filtering with nothing on screen to clear it.
+  const saved = JSON.parse(localStorage.getItem(FILTER_KEY) || "{}");
+  for (const k in NO_FILTER) if (k in saved) filter[k] = saved[k];
   // Before the filter existed, hiding rejected clips was its own setting.
   if (localStorage.getItem("splicebox.mapShowRejected") === "0" && !localStorage.getItem(FILTER_KEY)) {
     filter.rejected = false;
   }
 } catch {}
-const FILTER_INPUTS = { minFrames: "map-f-min-frames", maxFrames: "map-f-max-frames", minMB: "map-f-min-mb", maxMB: "map-f-max-mb" };
+const FILTER_INPUTS = { minSec: "map-f-min-sec", maxSec: "map-f-max-sec" };
 const FILTER_BOXES = { unreviewed: "map-f-unreviewed", kept: "map-f-kept", rejected: "map-f-rejected" };
 
-// The two histograms. `value` is null for clips the test doesn't apply to.
-const clipFrames = (p) => (p.fps > 0 ? Math.round(p.duration * p.fps) : null);
-const sourceMB = (p) => (p.source_size != null ? p.source_size / 1e6 : null);
+// The histograms. `value` is null for clips the test doesn't apply to.
+const clipSeconds = (p) => (p.kind === "image" ? null : p.duration);
 const HISTS = {
-  frames: { canvas: "map-h-frames", readout: "map-h-frames-readout", min: "minFrames", max: "maxFrames",
-    value: clipFrames, round: (v) => Math.max(1, Math.round(v)), unit: "frames", fmt: (v) => String(v) },
-  size: { canvas: "map-h-size", readout: "map-h-size-readout", min: "minMB", max: "maxMB",
-    value: sourceMB, round: (v) => roundSig(v, 2), unit: "MB", fmt: (v) => String(roundSig(v, 3)) },
+  len: { canvas: "map-h-len", readout: "map-h-len-readout", min: "minSec", max: "maxSec",
+    value: clipSeconds, round: (v) => roundSig(v, 2), unit: "s", fmt: (v) => String(roundSig(v, 3)) },
 };
 
 // Side panel width as a fraction of the view, set by dragging #map-divider.
@@ -157,7 +160,7 @@ export function init() {
   canvas.addEventListener("pointerup", (e) => {
     if (!down || Math.hypot(e.clientX - down.x, e.clientY - down.y) > 4) return;
     const hit = pick(e);
-    if (hit) select(hit);
+    if (hit) select(hit, false); // a click never moves the view
   });
   canvas.addEventListener("dblclick", async (e) => {
     const hit = pick(e);
@@ -343,14 +346,16 @@ function setupCamera() {
 
 const HELP = {
   2: "Drag to pan, scroll to zoom. Click a clip to preview it; double-click to add it to the timeline.",
-  3: "Drag to orbit, scroll to zoom, right-drag to pan. Click a clip to preview it; double-click to add it to the timeline.",
+  3: "Drag to orbit round the middle of the layout, scroll to zoom, right-drag to pan. Click a clip to preview it; double-click to add it to the timeline.",
   grid: "Click a clip to center it, hover to play it; double-click to add it to the timeline.",
 };
 
 // Canvas or grid, and the toolbar controls that only mean something on the canvas.
+// The grid ranks by CLIP cosine, so t-SNE / PCA don't apply to it.
 function applyMode() {
   renderer.domElement.style.display = grid ? "none" : "";
   $("map-grid").hidden = !grid;
+  $("map-method").hidden = grid;
   for (const id of ["map-path-on", "map-dim-on"]) $(id).disabled = grid;
   $("map-help").textContent = HELP[grid ? "grid" : dims];
   setHover(null);
@@ -369,10 +374,11 @@ function spriteSize() {
   return dims === 2 ? SPRITE_2D / camera.zoom : SPRITE;
 }
 
-// Bring a sprite into view. 3D orbits around it, as before; 2D pans only when
-// it is near the edge, so the path stays readable while stepping with →.
+// Bring a sprite into view while stepping with → / ←. 2D pans only when it is
+// near the edge, so the path stays readable. 3D leaves the orbit centre at the
+// layout's mean (the origin): the user turns the view, not the selection.
 function focusOn(s) {
-  if (dims === 3) { controls.target.copy(s.position); return; }
+  if (dims === 3) return;
   const ndc = s.position.clone().project(camera);
   if (Math.abs(ndc.x) < 0.75 && Math.abs(ndc.y) < 0.75) return;
   const d = new THREE.Vector3(s.position.x - controls.target.x, s.position.y - controls.target.y, 0);
@@ -434,8 +440,7 @@ function inRange(v, lo, hi) {
 const TESTS = {
   review: (p) => filter[p.review ?? "unreviewed"],
   tag: (p) => !filter.tag || (p.tags ?? []).includes(filter.tag),
-  frames: (p) => { const f = clipFrames(p); return f == null || inRange(f, filter.minFrames, filter.maxFrames); },
-  size: (p) => { const mb = sourceMB(p); return mb == null || inRange(mb, filter.minMB, filter.maxMB); },
+  len: (p) => { const t = clipSeconds(p); return t == null || inRange(t, filter.minSec, filter.maxSec); },
 };
 
 function passes(p, except = null) {
@@ -445,8 +450,7 @@ function passes(p, except = null) {
 
 function activeFilters() {
   let n = 0;
-  if (bound(filter.minFrames) != null || bound(filter.maxFrames) != null) n++;
-  if (bound(filter.minMB) != null || bound(filter.maxMB) != null) n++;
+  if (bound(filter.minSec) != null || bound(filter.maxSec) != null) n++;
   if (filter.tag) n++;
   if (Object.keys(FILTER_BOXES).some((k) => !filter[k])) n++;
   return n;
@@ -624,10 +628,7 @@ async function load() {
 function renderCount() {
   if (embedPending || !sprites.length) return;
   const shown = sprites.filter((s) => s.visible).length;
-  const hidden = sprites.length - shown;
-  $("map-status").textContent = (hidden ? `${shown} of ${sprites.length} clips shown` : `${shown} clip${shown === 1 ? "" : "s"}`)
-    + (grid ? ` · grid of the ${GRID_N} nearest by CLIP cosine`
-      : ` · ${dims}D ${method === "tsne" ? "t-SNE" : "PCA"} of CLIP embeddings`);
+  $("map-status").textContent = `${shown} of ${sprites.length} shown`;
 }
 
 async function pollEmbedding(pending) {
@@ -1103,7 +1104,7 @@ function renderRelated() {
     return el("div", {
       class: `rel${s.visible ? "" : " hidden"}${p.review ? ` ${p.review}` : ""}`,
       title: s.visible ? `${p.name} · ${p.duration.toFixed(1)} s · cosine ${nb.score.toFixed(3)}` : `${p.name} (hidden by the filter)`,
-      onclick: () => { if (s.visible) select(s); },
+      onclick: () => { if (s.visible) select(s, false); },
     },
     el("img", { src: `${p.thumb_url}?v=${p.in_t}-${p.out_t}`, alt: "", loading: "lazy" }),
     el("div", { class: "meta" }, el("span", { class: "nm" }, p.name), el("span", { class: "score mono" }, nb.score.toFixed(2))));

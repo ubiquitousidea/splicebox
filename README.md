@@ -70,8 +70,11 @@ source and rate, so reopening a source shows its curve right away.
 frames sampled across it. Then t-SNE (or PCA) lays out the whole library, flat
 (**2D**, the default) or in **3D**. In 2D, drag to pan and scroll to zoom; the
 thumbnails keep their size on screen, so zooming in spreads a crowded group
-apart. In 3D, drag to orbit. Click a clip to preview it, and double-click to add
-it to the timeline. The panel on the right is for the selected clip. It loops
+apart. In 3D, drag to orbit around the middle of the layout. Click a clip to
+preview it (the view stays where it is), and double-click to add it to the
+timeline. Hover the **?** at the right of the toolbar for the mouse and
+keyboard shortcuts. **Grid** shows the selected clip with its 8 nearest clips
+by CLIP cosine around it; t-SNE / PCA are hidden there because they don't apply. The panel on the right is for the selected clip. It loops
 there: `space` plays and pauses, `,` / `.` step one frame, `⇧,` / `⇧.` step one
 second, and the bar under the video scrubs through the clip. You can tag it and
 review it from the panel.
@@ -92,9 +95,11 @@ reject it with one of the numbered reasons listed under **Review** (out of
 focus, motion blur and exposure problem to start with). Add your own with
 **+ reason**, or click a reason to apply it. Press `x` on a rejected clip to
 keep it after all. `←` steps back through the clips you've reviewed, in the
-order you reviewed them, and `→` steps forward again. With **Path** ticked, the
-map draws the route through the clips you've reviewed, in review order (older
-steps fainter), and a dashed line to the clip `→` will go to next. In
+order you reviewed them, and `→` steps forward again. In 2D the map pans only
+when the next clip would be near the edge. With **Review path** ticked (it
+starts off), the map draws the route through the clips you've reviewed, in
+review order (older steps fainter), and a dashed line to the clip `→` will go
+to next. In
 **Filters**, untick **rejected** (or kept, or unreviewed) to hide those clips
 from the map without moving anything else.
 If only part of a clip is worth keeping, move the playhead to where it
@@ -107,14 +112,13 @@ been embedded and the map reloads.
 state is saved, so you can pick up where you left off.
 
 **Filtering clips.** **Filters** in the map's toolbar shows or hides the filter
-bar above the map. Clip length (frames) and source file size (MB) are
-histograms on a log scale. Drag a histogram's left or right handle to set the
-shortest / smallest or longest / largest clip shown, or type exact values under
-it. Drag a handle back to its end to remove that limit. Faint bars count every
+bar above the map. Clip length (seconds) is a histogram on a log scale. Drag
+its left or right handle to set the shortest or longest clip shown, or type
+exact values under it. Drag a handle back to its end to remove that limit. Faint bars count every
 clip; solid bars count the clips the *other* filters let through. You can also
 show only clips with a given tag, or only the review states you tick. Hidden
 clips stay where they are in the layout, and `→` / `←` skip them. Stills have
-no frame count, so the length filter lets them through. **Clear filters** shows
+no real length, so the length filter lets them through. **Clear filters** shows
 everything again. The filters, and whether the bar is open, are remembered
 between visits.
 
