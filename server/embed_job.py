@@ -1,5 +1,5 @@
-"""Embedding clips off the request thread, with progress (picky's embed_job.py
-pattern, over clips instead of images).
+"""Embedding clips and key frames off the request thread, with progress
+(picky's embed_job.py pattern, over clips instead of images).
 
 A cache warmer, not the source of truth: the map endpoint embeds anything still
 missing, so a dead job only costs time. One library-wide pass with one progress
@@ -9,6 +9,7 @@ the one in flight.
 """
 
 import threading
+from collections import deque
 
 from . import db, embed, media
 
@@ -30,9 +31,44 @@ def _set(**fields) -> None:
         _job.update(fields)
 
 
-def _pending() -> list[int]:
+def _pending() -> list[tuple[str, int]]:
     have = db.get_clip_embeddings()
-    return [c["id"] for c in db.list_clips() if c["id"] not in have]
+    clips = [("clip", c["id"]) for c in db.list_clips() if c["id"] not in have]
+    return clips + [("frame", i) for i in db.frames_missing_embedding()]
+
+
+# Key-frame grabs in flight ahead of the one being embedded: each is a seek
+# (~0.2 s on 4K), so overlapping them with CLIP inference roughly halves a pass
+# over thousands of frames.
+_PREFETCH = 6
+
+
+def _grab(frame_id: int):
+    frame = db.get_frame(frame_id)
+    if frame is None:
+        raise LookupError(f"frame {frame_id} is gone")
+    return embed.grab_key_frame(frame)
+
+
+def _work(pending: list[tuple[str, int]]):
+    """Yield (kind, id, callable doing the embedding), prefetching frame grabs."""
+    ahead: deque = deque()
+    frames = iter([i for kind, i in pending if kind == "frame"])
+
+    def top_up():
+        while len(ahead) < _PREFETCH:
+            i = next(frames, None)
+            if i is None:
+                return
+            ahead.append((i, media._tile_pool.submit(_grab, i)))
+
+    for kind, i in pending:
+        if kind == "clip":
+            yield kind, i, lambda i=i: embed.embed_clip(i)
+            continue
+        top_up()
+        fid, fut = ahead.popleft()
+        yield kind, fid, lambda fid=fid, fut=fut: embed.embed_frame(fid, fut.result())
 
 
 def start() -> dict:
@@ -56,14 +92,14 @@ def _run() -> None:
             pending = _pending()
             _set(phase="embed", done=0, total=len(pending))
             failed: list[str] = []
-            for n, clip_id in enumerate(pending, 1):
+            for n, (kind, item_id, run) in enumerate(_work(pending), 1):
                 try:
-                    embed.embed_clip(clip_id)
+                    run()
                 except LookupError:
                     pass  # deleted mid-pass
                 except media.MediaError as exc:
-                    print(f"splicebox: failed to embed clip {clip_id}: {exc}")
-                    failed.append(f"clip {clip_id}: {exc}")
+                    print(f"splicebox: failed to embed {kind} {item_id}: {exc}")
+                    failed.append(f"{kind} {item_id}: {exc}")
                 _set(done=n)
             with _lock:
                 if not _again:
@@ -71,7 +107,7 @@ def _run() -> None:
                         _job.update(
                             state="error",
                             phase=None,
-                            error=f"{len(failed)} clip(s) failed to embed ({failed[0]})",
+                            error=f"{len(failed)} item(s) failed to embed ({failed[0]})",
                         )
                     else:
                         _job.update(state="done", phase=None)

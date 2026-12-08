@@ -6,6 +6,8 @@ startup, a short-lived connection per call, and rows handed out as dicts.
 run never touches the real library.
 """
 
+import bisect
+import json
 from contextlib import contextmanager
 import os
 import sqlite3
@@ -129,6 +131,33 @@ CREATE TABLE IF NOT EXISTS motion (
   created_at TEXT NOT NULL,
   PRIMARY KEY (source_id, stride)
 );
+-- Key frames: moments found by motion peaks (peaks.py) and/or the birth of an
+-- object track (detect.py), shown in the map's Frames mode. A frame is a point
+-- in time, not media; a clip is cut around it by hand.
+CREATE TABLE IF NOT EXISTS frames (
+  id INTEGER PRIMARY KEY,
+  source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+  t REAL NOT NULL,             -- seconds into the source
+  motion_score REAL,           -- peak prominence (log units); NULL = not a motion peak
+  objects TEXT,                -- JSON list of class names of tracks born here; NULL = none
+  hint_in REAL,                -- suggested clip range around t
+  hint_out REAL,
+  thumb_path TEXT,             -- relative to DATA_DIR; written with the embedding
+  embedding BLOB,              -- float32 unit CLIP vector of this one frame
+  review TEXT,                 -- NULL = unreviewed | kept | rejected (as on clips)
+  reject_reason TEXT,
+  reviewed_at TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS frames_source ON frames(source_id, t);
+-- YOLO + ByteTrack output for a source (see detect.py), one row per source.
+CREATE TABLE IF NOT EXISTS object_tracks (
+  source_id INTEGER PRIMARY KEY REFERENCES sources(id) ON DELETE CASCADE,
+  version INTEGER NOT NULL,    -- detect._VERSION that computed it
+  params TEXT NOT NULL,        -- JSON: model, backend, fps, conf, classes
+  data BLOB NOT NULL,          -- zlib-compressed JSON: {tracks, samples}
+  created_at TEXT NOT NULL
+);
 -- Rejection reasons offered in the clip map, bound to number keys 1-9 in order.
 CREATE TABLE IF NOT EXISTS reject_reasons (
   position INTEGER PRIMARY KEY,
@@ -224,11 +253,25 @@ def get_source(source_id: int) -> dict | None:
     return _one("SELECT * FROM sources WHERE id = ?", (source_id,))
 
 
+# Per-source counts of key frames: all, those flagged by a new object, reviewed.
+_FRAME_COUNTS = (
+    "(SELECT COUNT(*) FROM frames f WHERE f.source_id = s.id) AS frame_count,"
+    " (SELECT COUNT(*) FROM frames f WHERE f.source_id = s.id AND f.objects IS NOT NULL)"
+    " AS frame_object_count,"
+    " (SELECT COUNT(*) FROM frames f WHERE f.source_id = s.id AND f.review IS NOT NULL)"
+    " AS frame_reviewed_count"
+)
+
+
 def list_sources() -> list[dict]:
     return _all(
-        "SELECT s.*, (SELECT COUNT(*) FROM clips c WHERE c.source_id = s.id) AS clip_count"
-        " FROM sources s ORDER BY s.id DESC"
+        "SELECT s.*, (SELECT COUNT(*) FROM clips c WHERE c.source_id = s.id) AS clip_count,"
+        f" {_FRAME_COUNTS} FROM sources s ORDER BY s.id DESC"
     )
+
+
+def frame_counts(source_id: int) -> dict:
+    return _one(f"SELECT {_FRAME_COUNTS} FROM sources s WHERE s.id = ?", (source_id,)) or {}
 
 
 def set_proxy(source_id: int, state: str, proxy_path: str | None = None) -> None:
@@ -671,4 +714,144 @@ def set_motion(source_id: int, stride: int, version: int, fps: float, vals: byte
         "INSERT OR REPLACE INTO motion (source_id, stride, version, fps, vals, created_at)"
         " VALUES (?,?,?,?,?,?)",
         (source_id, stride, version, fps, vals, now()),
+    )
+
+
+# ---------- key frames (see frames.py) ----------
+
+_FRAME_COLS = (
+    "f.id, f.source_id, f.t, f.motion_score, f.objects, f.hint_in, f.hint_out,"
+    " f.thumb_path, f.created_at, f.embedding IS NOT NULL AS embedded,"
+    " f.review, f.reject_reason, f.reviewed_at,"
+    " s.name AS source_name, s.kind, s.width, s.height, s.fps, s.duration AS source_duration"
+)
+_FRAME_FROM = "frames f JOIN sources s ON s.id = f.source_id"
+
+# The flag column each detector owns. A frame can carry both.
+FRAME_ORIGINS = {"motion": "motion_score", "object": "objects"}
+# A new detection this close to an existing frame flags that frame instead.
+FRAME_MERGE_S = 0.25
+
+
+def get_frame(frame_id: int) -> dict | None:
+    return _one(f"SELECT {_FRAME_COLS} FROM {_FRAME_FROM} WHERE f.id = ?", (frame_id,))
+
+
+def list_frames(source_id: int | None = None) -> list[dict]:
+    if source_id is None:
+        return _all(f"SELECT {_FRAME_COLS} FROM {_FRAME_FROM} ORDER BY f.source_id, f.t")
+    return _all(f"SELECT {_FRAME_COLS} FROM {_FRAME_FROM} WHERE f.source_id = ? ORDER BY f.t",
+                (source_id,))
+
+
+def delete_frame(frame_id: int) -> None:
+    _exec("DELETE FROM frames WHERE id = ?", (frame_id,))
+
+
+def get_frame_embedding(frame_id: int) -> bytes | None:
+    row = _one("SELECT embedding FROM frames WHERE id = ?", (frame_id,))
+    return row["embedding"] if row else None
+
+
+def get_frame_embeddings() -> dict[int, bytes]:
+    rows = _all("SELECT id, embedding FROM frames WHERE embedding IS NOT NULL")
+    return {r["id"]: r["embedding"] for r in rows}
+
+
+def frames_missing_embedding() -> list[int]:
+    return [r["id"] for r in _all("SELECT id FROM frames WHERE embedding IS NULL ORDER BY source_id, t")]
+
+
+def set_frame_embedding(frame_id: int, blob: bytes | None, thumb_path: str | None = None) -> None:
+    _exec("UPDATE frames SET embedding = ?, thumb_path = COALESCE(?, thumb_path) WHERE id = ?",
+          (blob, thumb_path, frame_id))
+
+
+def set_frame_review(frame_id: int, review: str | None, reason: str | None = None) -> None:
+    """Same rules as set_clip_review."""
+    if review is None:
+        _exec("UPDATE frames SET review = NULL, reject_reason = NULL, reviewed_at = NULL"
+              " WHERE id = ?", (frame_id,))
+        return
+    reason = reason if review == "rejected" else None
+    _exec(
+        "UPDATE frames SET review = ?, reject_reason = ?,"
+        " reviewed_at = COALESCE(reviewed_at, ?) WHERE id = ?",
+        (review, reason, now(), frame_id),
+    )
+
+
+def reset_kept_frames() -> int:
+    with connect() as conn:
+        return conn.execute(
+            "UPDATE frames SET review = NULL, reviewed_at = NULL WHERE review = 'kept'"
+        ).rowcount
+
+
+def merge_frames(source_id: int, origin: str, rows: list[dict]) -> dict:
+    """Make `rows` (`{t, value, hint_in, hint_out}`) this source's `origin` frames.
+
+    One transaction. Unreviewed frames flagged only by `origin` are deleted;
+    unreviewed frames that also carry the other flag just lose this one.
+    Reviewed frames keep everything: a verdict is never thrown away. Each new
+    row then flags the nearest frame within FRAME_MERGE_S, or becomes a new
+    frame. `value` is the score (motion) or class-name list (object).
+
+    Returns counts and the thumbnails of deleted frames, for the caller to unlink.
+    """
+    col = FRAME_ORIGINS[origin]
+    other = next(c for o, c in FRAME_ORIGINS.items() if o != origin)
+
+    with connect() as conn:
+        existing = [dict(r) for r in conn.execute(
+            f"SELECT id, t, review, thumb_path, {col} AS mine, {other} AS theirs"
+            " FROM frames WHERE source_id = ? ORDER BY t", (source_id,))]
+        removed, thumbs = 0, []
+        keep = []
+        for f in existing:
+            if f["mine"] is not None and f["review"] is None:
+                if f["theirs"] is None:
+                    conn.execute("DELETE FROM frames WHERE id = ?", (f["id"],))
+                    removed += 1
+                    if f["thumb_path"]:
+                        thumbs.append(f["thumb_path"])
+                    continue
+                conn.execute(f"UPDATE frames SET {col} = NULL WHERE id = ?", (f["id"],))
+            keep.append(f)
+        times = [f["t"] for f in keep]
+        added = flagged = 0
+        stamp = now()
+        for r in sorted(rows, key=lambda r: r["t"]):
+            value = json.dumps(r["value"]) if origin == "object" else r["value"]
+            k = bisect.bisect_left(times, r["t"])
+            near = [i for i in (k - 1, k) if 0 <= i < len(times)
+                    and abs(times[i] - r["t"]) <= FRAME_MERGE_S]
+            if near:
+                f = keep[min(near, key=lambda i: abs(times[i] - r["t"]))]
+                conn.execute(
+                    f"UPDATE frames SET {col} = ?, hint_in = COALESCE(hint_in, ?),"
+                    " hint_out = COALESCE(hint_out, ?) WHERE id = ?",
+                    (value, r.get("hint_in"), r.get("hint_out"), f["id"]))
+                flagged += 1
+                continue
+            fid = conn.execute(
+                f"INSERT INTO frames (source_id, t, {col}, hint_in, hint_out, created_at)"
+                " VALUES (?,?,?,?,?,?)",
+                (source_id, r["t"], value, r.get("hint_in"), r.get("hint_out"), stamp)).lastrowid
+            keep.insert(k, {"id": fid, "t": r["t"]})
+            times.insert(k, r["t"])
+            added += 1
+    return {"added": added, "flagged": flagged, "removed": removed, "removed_thumbs": thumbs}
+
+
+def get_object_tracks(source_id: int, version: int) -> dict | None:
+    return _one("SELECT * FROM object_tracks WHERE source_id = ? AND version = ?",
+                (source_id, version))
+
+
+def set_object_tracks(source_id: int, version: int, params: str, data: bytes) -> None:
+    _exec(
+        "INSERT OR REPLACE INTO object_tracks (source_id, version, params, data, created_at)"
+        " VALUES (?,?,?,?,?)",
+        (source_id, version, params, data, now()),
     )

@@ -75,6 +75,7 @@
           <div id="filmstrip-img"></div>
           <div id="filmstrip-range"></div>
           <div id="filmstrip-motion"></div>
+          <div id="filmstrip-peaks"></div>
           <div id="filmstrip-clips"></div>
           <div id="filmstrip-head"></div>
         </div>
@@ -97,6 +98,24 @@
             <label>Min clip <input id="motion-min" type="number" min="0" step="0.1" value="0.5"> s</label>
             <button id="motion-extract" class="primary">Extract</button>
           </div>
+          <div id="kf-row" class="row motion-row" hidden>
+            <b class="kf-title" title="Single frames at local peaks of motion, for Filter clips → Frames">Key frames</b>
+            <label title="Seconds of motion each slope estimate fits a line to; wider finds fewer, broader peaks">Window <input id="kf-window" type="number" min="0.1" step="0.1"> s</label>
+            <label title="How far a peak must rise above its surroundings, in log units (0.7 ≈ twice the motion)">Prominence ≥ <input id="kf-prom" type="number" min="0" step="0.1"></label>
+            <label title="Peaks closer than this keep only the stronger one">Gap ≥ <input id="kf-gap" type="number" min="0" step="0.5"> s</label>
+            <label title="Longest suggested clip around a peak">Clip ≤ <input id="kf-maxlen" type="number" min="0.5" step="0.5"> s</label>
+            <span id="kf-readout" class="mono hint"></span>
+            <button id="kf-extract" class="primary">Extract frames</button>
+          </div>
+          <div id="kf-objects-row" class="row motion-row" hidden>
+            <b class="kf-title" title="YOLO + ByteTrack; flags the frame where each new object appears">Objects</b>
+            <label title="Frames per second to run detection on">Every <input id="kf-fps" type="number" min="1" max="60" step="1"> fps</label>
+            <label title="Minimum detection confidence">Conf ≥ <input id="kf-conf" type="number" min="0.05" max="0.95" step="0.05"></label>
+            <label title="A track must last this long to count as a new object">Track ≥ <input id="kf-mintrack" type="number" min="0" step="0.1"> s</label>
+            <input id="kf-classes" class="kf-classes" type="text" aria-label="Object classes, comma separated" title="COCO class names, comma separated; empty = the defaults shown">
+            <button id="kf-detect">Detect objects</button>
+            <span id="kf-obj-status" class="hint"></span>
+          </div>
         </div>
       </div>
       <aside class="clipper-side">
@@ -109,6 +128,10 @@
     <section id="view-map" class="view">
       <div class="map-main">
         <div id="map-toolbar" class="row">
+          <div class="seg" id="map-subject">
+            <button data-subject="clips" class="active" title="Every clip, by what it looks like">Clips</button>
+            <button data-subject="frames" title="Key frames: motion peaks and new objects, one frame each">Frames</button>
+          </div>
           <div class="seg" id="map-method">
             <button data-method="tsne" class="active">t-SNE</button>
             <button data-method="pca">PCA</button>
@@ -121,6 +144,20 @@
           <button id="map-filters-toggle" aria-controls="map-filters" title="Show / hide the filters">Filters</button>
           <label title="Draw the path → has taken through the reviewed clips"><input type="checkbox" id="map-path-on"> Review path</label>
           <label title="Fade every clip except the selected one and its nearest neighbours"><input type="checkbox" id="map-dim-on"> Dim others</label>
+          <div id="map-find-wrap" class="find-wrap" hidden>
+            <button id="map-find" title="Find motion peaks (and optionally new objects) in every video">Find frames…</button>
+            <div id="map-find-pop" class="find-pop" hidden>
+              <p>Motion peaks in every video, with the Clipper's key-frame settings. Videos not yet
+                analyzed for motion are analyzed first (one decode each).</p>
+              <label>Motion every <input id="map-find-stride" type="number" min="1" max="30" step="1" value="5"> frames</label>
+              <label><input type="checkbox" id="map-find-detect"> Also find new objects (YOLO)</label>
+              <div id="map-find-detect-hint" class="hint"></div>
+              <div class="row">
+                <button id="map-find-go" class="primary">Find frames</button>
+                <button id="map-find-cancel">Close</button>
+              </div>
+            </div>
+          </div>
           <span id="map-status" class="hint"></span>
           <div class="help-tip" tabindex="0" aria-label="Mouse and keyboard help">?
             <div class="help-pop" role="tooltip">
@@ -130,11 +167,15 @@
                 <kbd>f</kbd> favorite / unfavorite<br>
                 <kbd>s</kbd> split at playhead · <kbd>space</kbd> play<br>
                 <kbd>,</kbd><kbd>.</kbd> frame · <kbd>⇧</kbd>+<kbd>,</kbd><kbd>.</kbd> 1 s</p>
+              <p class="keys" data-only="frames" hidden>Frames: <kbd>i</kbd> <kbd>o</kbd> in / out at playhead ·
+                drag on the strip moves the nearer one<br>
+                <kbd>Enter</kbd> cut clip, keep, next · <kbd>⇧</kbd>+<kbd>Enter</kbd> cut and stay<br>
+                <kbd>-</kbd> <kbd>=</kbd> wider / narrower strip · <kbd>Esc</kbd> suggested range</p>
             </div>
           </div>
         </div>
         <div id="map-filters" hidden>
-          <div class="hist-card">
+          <div class="hist-card" data-only="clips">
             <div class="hist-head"><span>Length</span><span id="map-h-len-readout" class="mono"></span></div>
             <canvas id="map-h-len" title="Drag the handles to set the shortest and longest clip shown"></canvas>
             <div class="hist-inputs">
@@ -144,9 +185,29 @@
               s
             </div>
           </div>
+          <div class="hist-card" data-only="frames" hidden>
+            <div class="hist-head"><span>Motion peak prominence</span><span id="map-h-prom-readout" class="mono"></span></div>
+            <canvas id="map-h-prom" title="Drag the handles to set the weakest and strongest motion peak shown"></canvas>
+            <div class="hist-inputs">
+              <input type="number" id="map-f-min-prom" min="0" step="any" placeholder="min" aria-label="Minimum prominence">
+              –
+              <input type="number" id="map-f-max-prom" min="0" step="any" placeholder="max" aria-label="Maximum prominence">
+            </div>
+          </div>
           <div class="hist-card filter-misc">
-            <label>Tag
+            <label data-only="clips">Tag
               <select id="map-f-tag" aria-label="Only clips with this tag"><option value="">All</option></select>
+            </label>
+            <div class="row map-filter-review" data-only="frames" hidden>
+              <span>Found by</span>
+              <label><input type="checkbox" id="map-f-motion"> motion</label>
+              <label><input type="checkbox" id="map-f-object"> new object</label>
+            </div>
+            <label data-only="frames" hidden>Object
+              <select id="map-f-class" aria-label="Only frames where this kind of object appears"><option value="">All</option></select>
+            </label>
+            <label data-only="frames" hidden title="Hide frames that already fall inside a clip">
+              <input type="checkbox" id="map-f-covered"> hide frames inside a clip
             </label>
             <div class="row map-filter-review">
               <span>Show</span>
@@ -154,7 +215,7 @@
               <label><input type="checkbox" id="map-f-kept"> kept</label>
               <label><input type="checkbox" id="map-f-rejected"> rejected</label>
             </div>
-            <label class="map-filter-fav" title="Show only clips marked with the heart">
+            <label class="map-filter-fav" data-only="clips" title="Show only clips marked with the heart">
               <input type="checkbox" id="map-f-favorites"> <span class="heart">♥</span> favorites only
             </label>
             <div><button id="map-filter-clear" title="Show every clip again">Clear filters</button></div>
@@ -179,7 +240,7 @@
         </div>
         <div>
           <div class="side-head">
-            <h3>Related clips</h3>
+            <h3 id="map-related-title">Related clips</h3>
             <label class="hint">n <input type="number" id="map-related-n" min="1" max="50" value="8"></label>
           </div>
           <div id="map-related" class="map-related"></div>

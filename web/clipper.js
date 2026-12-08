@@ -6,6 +6,7 @@ import { api, $, el, fmtTime, toast, fitCanvas, cssVar } from "./api.js";
 import { state, on, emit, addClipToTimeline } from "./state.js";
 import { tagEditor } from "./tags.js";
 import { segments, histogram, otsu, percentile, quantile } from "./motion.js";
+import * as keyframes from "./keyframes.js";
 
 let src = null;        // the open source
 let clips = [];
@@ -60,6 +61,7 @@ export function init() {
   }).observe(strip);
   on("clips", () => state.view === "clipper" && src && loadClips());
   initMotion();
+  keyframes.init({ src: () => src, stride: strideValue, redraw: () => motion && drawGraph() });
 }
 
 export async function show() {
@@ -96,6 +98,7 @@ function showEmpty(msg) {
   $("clipper-title").textContent = "Clips";
   $("filmstrip-img").style.backgroundImage = "";
   resetMotion();
+  keyframes.reset();
 }
 
 async function open(id) {
@@ -143,6 +146,7 @@ async function open(id) {
     v.src = `/api/sources/${id}/media`;
   }
   resetMotion();
+  keyframes.reset();
   loadFilmstrip();
   loadClips();
   renderMarks();
@@ -484,8 +488,10 @@ function applyMotion(st) {
     const top = Math.max(quantile(values, 0.95) * 1.5, threshold * 2);
     motion = { data: st, threshold, scaleMax: top || values.reduce((a, v) => Math.max(a, v), 0) || 1 };
     status.textContent = `${values.length} points`;
+    keyframes.motionReady(true);
   } else {
     motion = null;
+    keyframes.motionReady(false);
     if (st.state === "queued" || st.state === "running") {
       const pct = st.total ? Math.round((100 * st.done) / st.total) : 0;
       status.textContent = st.state === "queued" ? "Queued…" : `Analyzing… ${pct}%`;
@@ -563,6 +569,8 @@ function drawGraph(segs = currentSegments()) {
     if (i) g.lineTo(px, py); else g.moveTo(px, py);
   }
   g.stroke();
+
+  keyframes.drawOnGraph(g, x, W, H, dpr);
 
   const ty = y(motion.threshold);
   g.strokeStyle = "#fff";

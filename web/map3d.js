@@ -31,6 +31,14 @@
 //
 // Preview: space plays / pauses the selected clip, `,` / `.` step one frame
 // and ⇧, / ⇧. one second. Playback loops the clip's in→out range.
+//
+// Frames (the Clips | Frames toggle): the same map over key frames (motion
+// peaks and new-object frames, server/frames.py), each a single CLIP-embedded
+// frame. Review works the same way, with its own filter. The side panel is
+// framepane.js: a strip of the frames around the selected one with in / out
+// handles, and Enter cuts a clip there, keeps the frame and steps on. Points
+// tell which subject they are by their fields (isFramePoint), so per-point code
+// never depends on the toggle's timing.
 
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
@@ -40,9 +48,11 @@ import { LineGeometry } from "three/addons/lines/LineGeometry.js";
 import { LineSegmentsGeometry } from "three/addons/lines/LineSegmentsGeometry.js";
 import { LineMaterial } from "three/addons/lines/LineMaterial.js";
 import { api, $, el, fmtTime, toast } from "./api.js";
-import { state, on, addClipToTimeline } from "./state.js";
+import { state, on, emit, addClipToTimeline } from "./state.js";
 import { tagEditor } from "./tags.js";
 import { rangeHistogram, roundSig } from "./histfilter.js";
+import * as framePane from "./framepane.js";
+import { settings as kfSettings, peakParams, objectParams } from "./keyframes.js";
 
 const SCALE = 6;        // unit cube → world units
 const SPRITE = 1.2;     // sprite long edge, world units (3D)
@@ -84,6 +94,14 @@ let showPath = store.get(PATH_KEY, "0") === "1";
 let dimOthers = store.get(DIM_KEY, "1") === "1";
 let neighborN = Math.min(50, Math.max(1, Number(store.get(NEIGHBORS_KEY, "8")) || 8));
 
+// What the map shows: "clips", or "frames" (key frames, see framepane.js).
+const SUBJECT_KEY = "splicebox.mapSubject";
+let subject = store.get(SUBJECT_KEY, "clips") === "frames" ? "frames" : "clips";
+const isFrames = () => subject === "frames";
+// Frame points have a time `t` instead of an in / out range.
+const isFramePoint = (p) => p.in_t === undefined;
+const apiBase = (p) => (isFramePoint(p) ? "/api/frames" : "/api/clips");
+
 // "Nearest text": the selected clip's closest stock phrases (server/labels.py).
 const LABELS_KEY = "splicebox.mapLabels";
 let labelOpts = { on: false, n: 5 };
@@ -105,31 +123,54 @@ let busy = false;       // a review request is in flight; drop keys until it lan
 
 // Filter: clips that fail it are hidden, and → skips them. Empty bounds are off.
 // A still has no real length, so it passes the length test.
-const FILTER_KEY = "splicebox.mapFilter";
-const NO_FILTER = {
-  minSec: "", maxSec: "", tag: "",
-  unreviewed: true, kept: true, rejected: true,
-  favorites: false,
+// One filter per subject, each saved under its own key.
+const FILTER_KEYS = { clips: "splicebox.mapFilter", frames: "splicebox.mapFilter.frames" };
+const NO_FILTERS = {
+  clips: {
+    minSec: "", maxSec: "", tag: "",
+    unreviewed: true, kept: true, rejected: true,
+    favorites: false,
+  },
+  frames: {
+    minProm: "", maxProm: "", cls: "",
+    unreviewed: true, kept: true, rejected: true,
+    motion: true, object: true, hideCovered: false,
+  },
 };
-let filter = { ...NO_FILTER };
-try {
-  // Only keys the bar still has a control for: an old frames or MB bound
-  // would otherwise keep filtering with nothing on screen to clear it.
-  const saved = JSON.parse(localStorage.getItem(FILTER_KEY) || "{}");
-  for (const k in NO_FILTER) if (k in saved) filter[k] = saved[k];
-  // Before the filter existed, hiding rejected clips was its own setting.
-  if (localStorage.getItem("splicebox.mapShowRejected") === "0" && !localStorage.getItem(FILTER_KEY)) {
-    filter.rejected = false;
-  }
-} catch {}
-const FILTER_INPUTS = { minSec: "map-f-min-sec", maxSec: "map-f-max-sec" };
-const FILTER_BOXES = { unreviewed: "map-f-unreviewed", kept: "map-f-kept", rejected: "map-f-rejected" };
+function loadFilter(subj) {
+  const f = { ...NO_FILTERS[subj] };
+  try {
+    // Only keys the bar still has a control for: an old frames or MB bound
+    // would otherwise keep filtering with nothing on screen to clear it.
+    const saved = JSON.parse(localStorage.getItem(FILTER_KEYS[subj]) || "{}");
+    for (const k in f) if (k in saved) f[k] = saved[k];
+    // Before the filter existed, hiding rejected clips was its own setting.
+    if (subj === "clips" && localStorage.getItem("splicebox.mapShowRejected") === "0"
+        && !localStorage.getItem(FILTER_KEYS.clips)) {
+      f.rejected = false;
+    }
+  } catch {}
+  return f;
+}
+const filters = { clips: loadFilter("clips"), frames: loadFilter("frames") };
+let filter = filters[subject];
+// Controls by filter key; each subject uses the ones its filter has.
+const FILTER_INPUTS = {
+  minSec: "map-f-min-sec", maxSec: "map-f-max-sec", minProm: "map-f-min-prom", maxProm: "map-f-max-prom",
+};
+const FILTER_BOXES = {
+  unreviewed: "map-f-unreviewed", kept: "map-f-kept", rejected: "map-f-rejected",
+  favorites: "map-f-favorites", motion: "map-f-motion", object: "map-f-object", hideCovered: "map-f-covered",
+};
+const FILTER_SELECTS = { tag: "map-f-tag", cls: "map-f-class" };
 
-// The histograms. `value` is null for clips the test doesn't apply to.
+// The histograms. `value` is null for points the test doesn't apply to.
 const clipSeconds = (p) => (p.kind === "image" ? null : p.duration);
 const HISTS = {
-  len: { canvas: "map-h-len", readout: "map-h-len-readout", min: "minSec", max: "maxSec",
+  len: { subject: "clips", canvas: "map-h-len", readout: "map-h-len-readout", min: "minSec", max: "maxSec",
     value: clipSeconds, round: (v) => roundSig(v, 2), unit: "s", fmt: (v) => String(roundSig(v, 3)) },
+  prom: { subject: "frames", canvas: "map-h-prom", readout: "map-h-prom-readout", min: "minProm", max: "maxProm",
+    value: (p) => p.motion_score ?? null, round: (v) => roundSig(v, 2), unit: "", fmt: (v) => String(roundSig(v, 2)) },
 };
 
 // Side panel width as a fraction of the view, set by dragging #map-divider.
@@ -168,7 +209,7 @@ export function init() {
   });
   canvas.addEventListener("dblclick", async (e) => {
     const hit = pick(e);
-    if (!hit) return;
+    if (!hit || isFramePoint(hit.userData.point)) return;
     const p = hit.userData.point;
     await addClipToTimeline(p.id);
     toast(`Added “${p.name}” to the timeline`);
@@ -210,7 +251,8 @@ export function init() {
   on("tags", () => { renderTagOptions(); applyFilter(); });
   $("map-review-reset").onclick = async () => {
     $("map-review-reset").blur();
-    const out = await api.post("/api/clips/review/reset");
+    const noun = isFrames() ? "frame" : "clip";
+    const out = await api.post(`/api/${subject}/review/reset`);
     for (const s of sprites) {
       const p = s.userData.point;
       if (p.review === "kept") { p.review = null; p.reviewed_at = null; }
@@ -218,13 +260,15 @@ export function init() {
     renderProgress();
     if (selected) renderReviewState(selected.userData.point);
     refresh();
-    toast(`${out.cleared} kept clip${out.cleared === 1 ? "" : "s"} marked unreviewed`);
+    toast(`${out.cleared} kept ${noun}${out.cleared === 1 ? "" : "s"} marked unreviewed`);
   };
   api.get("/api/reject-reasons").then((r) => { reasons = r; renderReasons(); });
   clearSelected();
 }
 
 export function onKey(e) {
+  // The frame pane's own keys: playback, in / out, Enter to cut a clip.
+  if (selected && isFramePoint(selected.userData.point) && framePane.onKey(e)) return;
   // e.code, because Shift turns `,` / `.` into `<` / `>` in e.key.
   if (e.key === " " || e.code === "Comma" || e.code === "Period") {
     e.preventDefault();
@@ -243,10 +287,10 @@ export function onKey(e) {
   } else if (e.key === "x" || e.key === "X") {
     e.preventDefault();
     run(toggleReject);
-  } else if (e.key === "s" || e.key === "S") {
+  } else if ((e.key === "s" || e.key === "S") && !isFrames()) {
     e.preventDefault();
     run(splitSelected);
-  } else if (e.key === "f" || e.key === "F") {
+  } else if ((e.key === "f" || e.key === "F") && !isFrames()) {
     e.preventDefault();
     if (selected) run(() => toggleFavorite(selected));
   } else if (/^[1-9]$/.test(e.key) && Number(e.key) <= reasons.length) {
@@ -271,6 +315,7 @@ function initToolbar() {
       };
     }
   };
+  segs("map-subject", "subject", subject, setSubject);
   segs("map-method", "method", method, (m) => { method = m; load(); });
   segs("map-dims", "dims", grid ? "grid" : dims, (d) => {
     const nextGrid = d === "grid";
@@ -311,6 +356,82 @@ function initToolbar() {
   };
   box("map-path-on", showPath, (v) => { showPath = v; store.set(PATH_KEY, v ? "1" : "0"); renderOverlay(); });
   box("map-dim-on", dimOthers, (v) => { dimOthers = v; store.set(DIM_KEY, v ? "1" : "0"); refresh(); });
+  initFind();
+}
+
+// Clips ↔ Frames: a different set of points, filter and side panel; the
+// camera, method and dims stay.
+function setSubject(v) {
+  if (v === subject) return;
+  subject = v;
+  store.set(SUBJECT_KEY, v);
+  filter = filters[subject];
+  clearSelected();
+  layout = null;
+  build([]);
+  syncFilterControls();
+  renderProgress();
+  applyMode();
+  $("map-status").textContent = "";
+  load();
+}
+
+// ---------- find frames in every video ----------
+
+let libraryTimer = null;
+
+function initFind() {
+  const pop = $("map-find-pop");
+  $("map-find").onclick = () => {
+    pop.hidden = !pop.hidden;
+    if (pop.hidden) return;
+    $("map-find-stride").value = $("motion-stride").value || "5";
+    api.get("/api/detect/available").then((d) => {
+      $("map-find-detect").disabled = !d.available;
+      $("map-find-detect-hint").textContent = d.available
+        ? `${d.model}; runs once per video and is reused after that.` : d.hint;
+    });
+  };
+  $("map-find-cancel").onclick = () => { pop.hidden = true; };
+  $("map-find-go").onclick = async () => {
+    const stride = Math.min(30, Math.max(1, Math.round(Number($("map-find-stride").value)) || 5));
+    const s = kfSettings();
+    const detectInfo = await api.get("/api/detect/available");
+    const st = await api.post("/api/frames/extract-all", {
+      motion: peakParams(s, stride),
+      detect: $("map-find-detect").checked && detectInfo.available,
+      objects: objectParams(s, detectInfo.classes),
+    });
+    pop.hidden = true;
+    pollLibrary(st);
+  };
+}
+
+// The library job's progress owns the status line while it runs.
+let libraryWasRunning = false;
+
+async function pollLibrary(st) {
+  clearTimeout(libraryTimer);
+  st ??= await api.get("/api/frames/extract-all");
+  if (st.state === "queued" || st.state === "running") {
+    libraryWasRunning = true;
+    if (isFrames()) {
+      $("map-status").textContent = `Finding frames… ${st.done} / ${st.total} videos`
+        + `${st.current ? ` · ${st.current}` : ""}${st.phase ? ` · ${st.phase}` : ""}`;
+    }
+    if (running) libraryTimer = setTimeout(() => pollLibrary(), 1000);
+    return;
+  }
+  if (!libraryWasRunning) return;
+  libraryWasRunning = false;
+  if (st.state === "done") {
+    const failed = st.errors.length;
+    toast(`Found ${st.added} new key frame${st.added === 1 ? "" : "s"}`
+      + `${failed ? ` · ${failed} video(s) failed: ${st.errors[0]}` : ""}`, failed > 0);
+  } else if (st.state === "error") {
+    toast(`Finding frames failed: ${st.error}`, true);
+  }
+  if (isFrames() && running) load();
 }
 
 // ---------- camera ----------
@@ -355,6 +476,7 @@ const HELP = {
   2: "Drag to pan, scroll to zoom. Click a clip to preview it; double-click to add it to the timeline.",
   3: "Drag to orbit round the middle of the layout, scroll to zoom, right-drag to pan. Click a clip to preview it; double-click to add it to the timeline.",
   grid: "Click a clip to center it, hover to play it; double-click to add it to the timeline.",
+  frames: "Each point is one key frame. Select one, set in / out on the strip of frames around it, and press Enter to cut a clip and move on.",
 };
 
 // Canvas or grid, and the toolbar controls that only mean something on the canvas.
@@ -364,7 +486,11 @@ function applyMode() {
   $("map-grid").hidden = !grid;
   $("map-method").hidden = grid;
   for (const id of ["map-path-on", "map-dim-on"]) $(id).disabled = grid;
-  $("map-help").textContent = HELP[grid ? "grid" : dims];
+  $("map-help").textContent = HELP[grid ? "grid" : dims] + (isFrames() ? ` ${HELP.frames}` : "");
+  $("map-find-wrap").hidden = !isFrames();
+  $("map-related-title").textContent = isFrames() ? "Related frames" : "Related clips";
+  if (!isFrames()) $("map-find-pop").hidden = true;
+  for (const n of document.querySelectorAll("#view-map [data-only]")) n.hidden = n.dataset.only !== subject;
   setHover(null);
   if (!grid) stopGridVideos();
 }
@@ -398,14 +524,16 @@ function focusOn(s) {
 function initFilter() {
   for (const [k, id] of Object.entries(FILTER_INPUTS)) {
     const input = $(id);
-    input.value = filter[k];
     input.addEventListener("input", () => { filter[k] = input.value.trim(); applyFilter(); });
     input.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === "Escape") input.blur(); });
   }
   for (const [k, id] of Object.entries(FILTER_BOXES)) {
     const box = $(id);
-    box.checked = filter[k];
     box.addEventListener("change", () => { box.blur(); filter[k] = box.checked; applyFilter(); });
+  }
+  for (const [k, id] of Object.entries(FILTER_SELECTS)) {
+    const sel = $(id);
+    sel.addEventListener("change", () => { sel.blur(); filter[k] = sel.value; applyFilter(); });
   }
   for (const h of Object.values(HISTS)) {
     h.ctl = rangeHistogram({
@@ -419,20 +547,19 @@ function initFilter() {
       },
     });
   }
-  const tag = $("map-f-tag");
-  tag.addEventListener("change", () => { tag.blur(); filter.tag = tag.value; applyFilter(); });
-  const fav = $("map-f-favorites");
-  fav.checked = !!filter.favorites;
-  fav.addEventListener("change", () => { fav.blur(); filter.favorites = fav.checked; applyFilter(); });
   $("map-filter-clear").onclick = () => {
     $("map-filter-clear").blur();
-    filter = { ...NO_FILTER };
-    for (const id of Object.values(FILTER_INPUTS)) $(id).value = "";
-    for (const id of Object.values(FILTER_BOXES)) $(id).checked = true;
-    tag.value = "";
-    fav.checked = false;
+    filter = filters[subject] = { ...NO_FILTERS[subject] };
+    syncFilterControls();
     applyFilter();
   };
+  syncFilterControls();
+}
+
+// Every control shows the current subject's filter.
+function syncFilterControls() {
+  for (const [k, id] of Object.entries(FILTER_INPUTS)) if (k in filter) $(id).value = filter[k];
+  for (const [k, id] of Object.entries(FILTER_BOXES)) if (k in filter) $(id).checked = !!filter[k];
   renderTagOptions();
 }
 
@@ -446,33 +573,49 @@ function inRange(v, lo, hi) {
   return !((a != null && v < a) || (b != null && v > b));
 }
 
-// One predicate per filter, so each histogram can show the clips that pass
+// One predicate per filter, so each histogram can show the points that pass
 // every filter but its own.
 const TESTS = {
-  review: (p) => filter[p.review ?? "unreviewed"],
-  tag: (p) => !filter.tag || (p.tags ?? []).includes(filter.tag),
-  fav: (p) => !filter.favorites || !!p.favorite,
-  len: (p) => { const t = clipSeconds(p); return t == null || inRange(t, filter.minSec, filter.maxSec); },
+  clips: {
+    review: (p) => filter[p.review ?? "unreviewed"],
+    tag: (p) => !filter.tag || (p.tags ?? []).includes(filter.tag),
+    fav: (p) => !filter.favorites || !!p.favorite,
+    len: (p) => { const t = clipSeconds(p); return t == null || inRange(t, filter.minSec, filter.maxSec); },
+  },
+  frames: {
+    review: (p) => filter[p.review ?? "unreviewed"],
+    // With both kinds ticked everything shows, even a reviewed frame whose
+    // detector no longer flags it.
+    flag: (p) => (filter.motion && filter.object)
+      || (filter.motion && p.motion_score != null) || (filter.object && (p.objects?.length ?? 0) > 0),
+    cls: (p) => !filter.cls || (p.objects ?? []).includes(filter.cls),
+    covered: (p) => !filter.hideCovered || !p.covered,
+    prom: (p) => p.motion_score == null || inRange(p.motion_score, filter.minProm, filter.maxProm),
+  },
 };
 
 function passes(p, except = null) {
-  for (const k in TESTS) if (k !== except && !TESTS[k](p)) return false;
+  const tests = TESTS[subject];
+  for (const k in tests) if (k !== except && !tests[k](p)) return false;
   return true;
 }
 
 function activeFilters() {
+  const no = NO_FILTERS[subject];
   let n = 0;
-  if (bound(filter.minSec) != null || bound(filter.maxSec) != null) n++;
-  if (filter.tag) n++;
-  if (filter.favorites) n++;
-  if (Object.keys(FILTER_BOXES).some((k) => !filter[k])) n++;
+  for (const [a, b] of [["minSec", "maxSec"], ["minProm", "maxProm"]]) {
+    if (a in filter && (bound(filter[a]) != null || bound(filter[b]) != null)) n++;
+  }
+  if (["unreviewed", "kept", "rejected"].some((k) => !filter[k])) n++;
+  if (filter.motion === false || filter.object === false) n++;
+  for (const k of ["tag", "cls", "favorites", "hideCovered"]) if (k in filter && filter[k] !== no[k]) n++;
   return n;
 }
 
 const isFiltering = () => activeFilters() > 0;
 
 function applyFilter() {
-  try { localStorage.setItem(FILTER_KEY, JSON.stringify(filter)); } catch {}
+  try { localStorage.setItem(FILTER_KEYS[subject], JSON.stringify(filter)); } catch {}
   refresh();
   renderCount();
 }
@@ -490,6 +633,7 @@ function drawHists() {
   if ($("map-filters").hidden) return;
   const points = sprites.map((s) => s.userData.point);
   for (const [key, h] of Object.entries(HISTS)) {
+    if (h.subject !== subject) continue;
     const all = [], passing = [];
     for (const p of points) {
       const v = h.value(p);
@@ -506,13 +650,15 @@ function drawHists() {
   }
 }
 
-// Tags on the clips in the map, plus the chosen one so it never vanishes from the list.
+// Tags (clips) or object classes (frames) on the points in the map, plus the
+// chosen one so it never vanishes from the list.
 function renderTagOptions() {
-  const names = new Set(sprites.flatMap((s) => s.userData.point.tags ?? []));
-  if (filter.tag) names.add(filter.tag);
-  $("map-f-tag").replaceChildren(
+  const [key, field] = isFrames() ? ["cls", "objects"] : ["tag", "tags"];
+  const names = new Set(sprites.flatMap((s) => s.userData.point[field] ?? []));
+  if (filter[key]) names.add(filter[key]);
+  $(FILTER_SELECTS[key]).replaceChildren(
     el("option", { value: "" }, "All"),
-    ...[...names].sort().map((t) => el("option", { value: t, selected: t === filter.tag }, t)),
+    ...[...names].sort().map((t) => el("option", { value: t, selected: t === filter[key] }, t)),
   );
 }
 
@@ -569,17 +715,21 @@ export function show() {
     if (grid) loopGridVideos();
     else renderer.render(scene, camera);
     updateTransport();
+    framePane.tick();
     raf = requestAnimationFrame(loop);
   };
   loop();
+  pollLibrary();
 }
 
 export function hide() {
   running = false;
   cancelAnimationFrame(raf);
   clearTimeout(statusTimer);
+  clearTimeout(libraryTimer);
   const v = $("map-selected").querySelector("video");
   v?.pause();
+  framePane.stop();
   stopGridVideos();
 }
 
@@ -605,9 +755,10 @@ function resize() {
 
 async function load() {
   clearTimeout(statusTimer);
-  const data = await api.get(`/api/clips/map?method=${method}&dims=${dims}`);
+  const want = subject;
+  const data = await api.get(`/api/${want}/map?method=${method}&dims=${dims}`);
   // The toggles moved on while this was in flight; the newer load wins.
-  if (data.method !== method || data.dims !== dims) return;
+  if (subject !== want || data.method !== method || data.dims !== dims) return;
   embedPending = data.pending;
   if (data.layout !== layout) {
     layout = data.layout;
@@ -631,7 +782,9 @@ async function load() {
   renderTagOptions();
   const status = $("map-status");
   if (!data.points.length && !data.pending) {
-    status.textContent = "No clips yet. Cut some in the Clipper.";
+    status.textContent = isFrames()
+      ? "No key frames yet. Find them in the Clipper's motion panel, or with “Find frames…”."
+      : "No clips yet. Cut some in the Clipper.";
   } else if (data.pending) {
     pollEmbedding(data.pending);
   } else {
@@ -656,9 +809,10 @@ async function pollEmbedding(pending) {
     const mb = (b) => (b / 1e6).toFixed(0);
     status.textContent = `Downloading CLIP model… ${mb(s.done)}${s.total ? ` / ${mb(s.total)}` : ""} MB`;
   } else if (s.phase === "embed") {
-    status.textContent = `Embedding clips… ${s.done} / ${s.total}`;
+    status.textContent = `Embedding ${isFrames() ? "frames and clips" : "clips"}… ${s.done} / ${s.total}`;
   } else {
-    status.textContent = `Embedding ${pending} clip${pending === 1 ? "" : "s"}…`;
+    const noun = isFrames() ? "frame" : "clip";
+    status.textContent = `Embedding ${pending} ${noun}${pending === 1 ? "" : "s"}…`;
   }
   if (s.state === "done") {
     load();
@@ -680,8 +834,25 @@ function texture(url) {
 }
 
 // The thumb URL stays the same when a split changes the clip's range.
+function thumbUrl(p) {
+  return isFramePoint(p) ? p.thumb_url : `${p.thumb_url}?v=${p.in_t}-${p.out_t}`;
+}
+
 function thumbTexture(p) {
-  return texture(`${p.thumb_url}?v=${p.in_t}-${p.out_t}`);
+  return texture(thumbUrl(p));
+}
+
+// Tooltip and caption text for a point.
+function describe(p) {
+  if (!isFramePoint(p)) return `${p.name} · ${p.duration.toFixed(1)} s`;
+  return [p.name, p.objects?.length ? p.objects.join(", ") : null, p.covered ? "in a clip" : null]
+    .filter(Boolean).join(" · ");
+}
+
+// The range a hover preview loops: a clip's in→out, a frame's suggested range.
+function rangeOf(p) {
+  if (!isFramePoint(p)) return [p.in_t, p.out_t];
+  return [p.hint_in ?? Math.max(0, p.t - 1.5), p.hint_out ?? p.t + 1.5];
 }
 
 function fitSprite(s, k = 1) {
@@ -894,7 +1065,10 @@ async function goForward() {
   const next = peekForward();
   if (selected && selected.userData.point.review == null) await setReview(selected, "kept");
   if (next) select(next);
-  else toast(isFiltering() ? "No unreviewed clips match the filter" : "Every clip has been reviewed");
+  else {
+    const noun = isFrames() ? "frame" : "clip";
+    toast(isFiltering() ? `No unreviewed ${noun}s match the filter` : `Every ${noun} has been reviewed`);
+  }
 }
 
 function goBack() {
@@ -906,7 +1080,7 @@ function goBack() {
 }
 
 function needSelected() {
-  if (!selected) toast("Select a clip first (click one, or press →)");
+  if (!selected) toast(`Select a ${isFrames() ? "frame" : "clip"} first (click one, or press →)`);
   return selected;
 }
 
@@ -950,7 +1124,7 @@ async function splitSelected() {
 // Not emitted as "clips": that would reload the map in the middle of a review.
 async function setReview(s, review, reason = null) {
   const p = s.userData.point;
-  const out = await api.put(`/api/clips/${p.id}/review`, { review, reason });
+  const out = await api.put(`${apiBase(p)}/${p.id}/review`, { review, reason });
   p.review = out.review;
   p.reject_reason = out.reject_reason;
   p.reviewed_at = out.reviewed_at;
@@ -1033,6 +1207,7 @@ function renderReasons() {
 function clearSelected() {
   const panel = $("map-selected");
   panel.querySelector("video")?.pause();
+  framePane.stop();
   cur = null;
   selected = null;
   neighbors = { id: null, list: [], pending: false };
@@ -1040,7 +1215,7 @@ function clearSelected() {
   ++neighborSeq;
   ++labelSeq;
   panel.classList.add("empty");
-  panel.replaceChildren("No clip selected. Click one, or press ", el("kbd", {}, "→"), ".");
+  panel.replaceChildren(`No ${isFrames() ? "frame" : "clip"} selected. Click one, or press `, el("kbd", {}, "→"), ".");
   $("map-labels").replaceChildren();
   renderReasons();
   refresh();
@@ -1067,7 +1242,7 @@ function setHover(s, e) {
   if (!s || !e) { tip.hidden = true; return; }
   const p = s.userData.point;
   const r = renderer.domElement.getBoundingClientRect();
-  tip.textContent = `${p.name} · ${p.duration.toFixed(1)} s`;
+  tip.textContent = describe(p);
   tip.style.left = `${e.clientX - r.left + 14}px`;
   tip.style.top = `${e.clientY - r.top + 10}px`;
   tip.hidden = false;
@@ -1095,7 +1270,7 @@ async function loadNeighbors(p, quiet = false) {
   }
   let data;
   try {
-    data = await api.get(`/api/clips/${p.id}/neighbors?n=${NEIGHBOR_FETCH}`);
+    data = await api.get(`${apiBase(p)}/${p.id}/neighbors?n=${NEIGHBOR_FETCH}`);
   } catch (err) {
     if (seq === neighborSeq) $("map-related").replaceChildren(el("div", { class: "hint" }, `Related clips failed: ${err.message}`));
     return;
@@ -1130,20 +1305,20 @@ function renderRelated() {
   if (!selected) { box.replaceChildren(el("div", { class: "hint" }, "Select a clip to see the clips most like it.")); return; }
   if (neighbors.id !== selected.userData.point.id || neighbors.pending) {
     box.replaceChildren(el("div", { class: "hint" }, neighbors.pending && neighbors.id === selected.userData.point.id
-      ? "Waiting for this clip's embedding…" : "Finding related clips…"));
+      ? "Waiting for this embedding…" : "Finding related…"));
     return;
   }
-  if (!neighbors.list.length) { box.replaceChildren(el("div", { class: "hint" }, "No other embedded clips.")); return; }
+  if (!neighbors.list.length) { box.replaceChildren(el("div", { class: "hint" }, "Nothing else is embedded yet.")); return; }
   box.replaceChildren(...related().map((nb) => {
     const s = spriteFor(nb.id);
     if (!s) return null; // embedded since the map loaded
     const p = s.userData.point;
     return el("div", {
       class: `rel${s.visible ? "" : " hidden"}${p.review ? ` ${p.review}` : ""}`,
-      title: s.visible ? `${p.name} · ${p.duration.toFixed(1)} s · cosine ${nb.score.toFixed(3)}` : `${p.name} (hidden by the filter)`,
+      title: s.visible ? `${describe(p)} · cosine ${nb.score.toFixed(3)}` : `${p.name} (hidden by the filter)`,
       onclick: () => { if (s.visible) select(s, false); },
     },
-    el("img", { src: `${p.thumb_url}?v=${p.in_t}-${p.out_t}`, alt: "", loading: "lazy" }),
+    el("img", { src: thumbUrl(p), alt: "", loading: "lazy" }),
     el("div", { class: "meta" }, el("span", { class: "nm" }, p.name), el("span", { class: "score mono" }, nb.score.toFixed(2))));
   }));
 }
@@ -1198,7 +1373,7 @@ function gridCell() {
   });
   c.root.addEventListener("dblclick", async () => {
     const p = gridClicked;
-    if (!p) return;
+    if (!p || isFramePoint(p)) return;
     await addClipToTimeline(p.id);
     toast(`Added “${p.name}” to the timeline`);
   });
@@ -1211,7 +1386,7 @@ function gridCell() {
 // a hover video keeps playing through review and filter refreshes.
 function fillCell(c, it, center) {
   const p = it && it !== "pending" ? it.s.userData.point : null;
-  const key = p ? `${p.id}:${p.in_t}-${p.out_t}` : String(it);
+  const key = p ? `${p.id}:${thumbUrl(p)}` : String(it);
   c.s = p ? it.s : null;
   c.p = p;
   if (c.key !== key) {
@@ -1220,10 +1395,10 @@ function fillCell(c, it, center) {
     c.root.replaceChildren();
     if (p) {
       c.root.append(
-        el("img", { src: `${p.thumb_url}?v=${p.in_t}-${p.out_t}`, alt: "", draggable: false }),
+        el("img", { src: thumbUrl(p), alt: "", draggable: false }),
         el("div", { class: "cap" }, el("span", { class: "nm" }), el("span", { class: "score mono" })),
         el("button", {
-          class: "fav", type: "button",
+          class: "fav", type: "button", hidden: isFramePoint(p),
           onclick: (e) => { e.stopPropagation(); e.currentTarget.blur(); if (c.s) run(() => toggleFavorite(c.s)); },
           ondblclick: (e) => e.stopPropagation(),
         }),
@@ -1235,7 +1410,7 @@ function fillCell(c, it, center) {
   }
   c.root.className = `cell${center ? " center" : ""}${p ? "" : " blank"}${p?.review ? ` ${p.review}` : ""}`;
   if (!p) { c.root.removeAttribute("title"); return; }
-  const dur = `${p.duration.toFixed(1)} s`;
+  const dur = isFramePoint(p) ? fmtTime(p.t) : `${p.duration.toFixed(1)} s`;
   setHeart(c.root.querySelector(".fav"), !!p.favorite);
   c.root.querySelector(".nm").textContent = p.name;
   c.root.querySelector(".score").textContent = center ? dur : `${dur} · ${it.score.toFixed(2)}`;
@@ -1247,7 +1422,8 @@ function fillCell(c, it, center) {
 function startCellVideo(c) {
   const p = c.p;
   if (!p || p.kind === "image" || c.video) return;
-  const v = el("video", { src: `/api/sources/${p.source_id}/media#t=${p.in_t},${p.out_t}`, muted: true, autoplay: true, playsinline: true });
+  const [a, b] = rangeOf(p);
+  const v = el("video", { src: `/api/sources/${p.source_id}/media#t=${a},${b}`, muted: true, autoplay: true, playsinline: true });
   v.muted = true;
   c.video = v;
   c.root.insertBefore(v, c.root.querySelector(".cap"));
@@ -1270,8 +1446,9 @@ function loopGridVideos() {
   for (const c of gridCells ?? []) {
     const v = c.video, p = c.p;
     if (!v || !p) continue;
-    if (v.currentTime >= p.out_t - 0.5 / (p.fps || 30) ||v.currentTime < p.in_t - 0.5) {
-      v.currentTime = p.in_t;
+    const [a, b] = rangeOf(p);
+    if (v.currentTime >= b - 0.5 / (p.fps || 30) || v.currentTime < a - 0.5) {
+      v.currentTime = a;
       if (v.paused) v.play().catch(() => {});
     }
   }
@@ -1281,6 +1458,15 @@ function showSelected(p) {
   const panel = $("map-selected");
   panel.classList.remove("empty");
   panel.querySelector("video")?.pause();
+  framePane.stop();
+  if (isFramePoint(p)) {
+    cur = null;
+    framePane.show(panel, p, frameCtx);
+    renderReviewState(p);
+    renderLabels(p);
+    framePane.prefetch(peekForward()?.userData.point);
+    return;
+  }
   let media, transport = null;
   if (p.kind === "image") {
     cur = null;
@@ -1414,7 +1600,7 @@ async function renderLabels(p, quiet = false) {
   if (!quiet) slot.replaceChildren(el("div", { class: "hint" }, "Finding nearest text…"));
   let data;
   try {
-    data = await api.get(`/api/clips/${p.id}/labels?n=${labelOpts.n}`);
+    data = await api.get(`${apiBase(p)}/${p.id}/labels?n=${labelOpts.n}`);
   } catch (err) {
     if (seq === labelSeq) slot.replaceChildren(el("div", { class: "hint" }, `Nearest text failed: ${err.message}`));
     return;
@@ -1426,7 +1612,7 @@ async function renderLabels(p, quiet = false) {
     return;
   }
   if (data.pending) {
-    slot.replaceChildren(el("div", { class: "hint" }, "This clip isn't embedded yet. Waiting for it…"));
+    slot.replaceChildren(el("div", { class: "hint" }, "Not embedded yet. Waiting for it…"));
     // The server has started the embed job; check again until it lands, unless
     // the selection, the options or the view changed in the meantime.
     setTimeout(() => {
@@ -1448,3 +1634,23 @@ async function renderLabels(p, quiet = false) {
       "The closest of ~850 stock phrases by CLIP cosine. There is always a closest one, so compare the scores rather than trusting the top match."),
   );
 }
+
+// ---------- frames: what the frame pane needs from the map ----------
+
+const frameCtx = {
+  run,
+  // A clip was cut around frame `p`: mark the frames it covers, keep `p`, and
+  // with `advance` go on to where → would go.
+  async created(p, clip, advance) {
+    for (const s of sprites) {
+      const q = s.userData.point;
+      if (q.source_id === clip.source_id && q.t >= clip.in_t && q.t <= clip.out_t) q.covered = true;
+    }
+    const s = spriteFor(p.id);
+    if (s && s.userData.point.review !== "kept") await setReview(s, "kept");
+    else refresh();
+    renderCount();
+    emit("clips");
+    if (advance && s === selected) await goForward();
+  },
+};
