@@ -151,6 +151,19 @@ function fmtDate(iso) {
   return d.toLocaleString(undefined, { year: "numeric", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
 }
 
+// Key frames found in a video (Clipper → Key frames, or Filter clips → Frames).
+function frameBadge(s) {
+  if (s.kind !== "video") return null;
+  const n = s.frame_count ?? 0;
+  const parts = [];
+  if (s.frame_object_count) parts.push(`${s.frame_object_count} with new objects`);
+  if (n) parts.push(`${s.frame_reviewed_count} reviewed`);
+  return el("span", {
+    class: `badge${n ? "" : " dim"}`,
+    title: n ? `Key frames: ${parts.join(" · ")}` : "No key frames extracted yet",
+  }, `${n} frame${n === 1 ? "" : "s"}`);
+}
+
 function card(s) {
   const sub = s.kind === "image"
     ? `image · ${s.width}×${s.height}`
@@ -190,7 +203,7 @@ function card(s) {
       el("div", { class: "sub" }, sub),
       el("div", { class: "sub", title: s.captured_at ? "Capture date from the file's metadata" : "No capture date in the file's metadata" },
         s.captured_at ? `captured ${fmtDate(s.captured_at)}` : `imported ${fmtDate(s.created_at)}`),
-      el("div", {}, badge),
+      el("div", { class: "badges" }, badge, frameBadge(s)),
       tagEditor({
         tags: s.tags, inherited: s.clip_tags,
         onSave: async (tags) => {

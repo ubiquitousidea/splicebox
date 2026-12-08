@@ -73,6 +73,8 @@ def test_extract_replaces_unreviewed_and_keeps_reviewed(client, source):
     sid = source["id"]
     out = client.post(f"/api/sources/{sid}/frames/motion", json=PARAMS).json()
     assert out["added"] == 2
+    listed = next(s for s in client.get("/api/sources").json() if s["id"] == sid)
+    assert (listed["frame_count"], listed["frame_object_count"], listed["frame_reviewed_count"]) == (2, 0, 0)
     first, second = client.get(f"/api/sources/{sid}/frames").json()
     assert first["motion_score"] > 0 and first["objects"] == []
     assert first["name"].startswith("bursts @ ")
@@ -85,6 +87,8 @@ def test_extract_replaces_unreviewed_and_keeps_reviewed(client, source):
     assert out == {"added": 0, "flagged": 0, "removed": 1, "found": 0}
     left = client.get(f"/api/sources/{sid}/frames").json()
     assert [f["id"] for f in left] == [first["id"]]
+    one = client.get(f"/api/sources/{sid}").json()
+    assert (one["frame_count"], one["frame_reviewed_count"]) == (1, 1)
 
     # Back to the old settings: the reviewed frame is flagged again, not duplicated.
     out = client.post(f"/api/sources/{sid}/frames/motion", json=PARAMS).json()

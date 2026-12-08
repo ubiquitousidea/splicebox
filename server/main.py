@@ -88,6 +88,7 @@ def get_source(source_id: int):
     s = db.get_source(source_id) or _404("source")
     out = _source_out(s, db.tags_for_sources([source_id])[source_id])
     out["clip_count"] = len(db.list_clips(source_id))
+    out.update(db.frame_counts(source_id))
     return out
 
 

@@ -253,11 +253,25 @@ def get_source(source_id: int) -> dict | None:
     return _one("SELECT * FROM sources WHERE id = ?", (source_id,))
 
 
+# Per-source counts of key frames: all, those flagged by a new object, reviewed.
+_FRAME_COUNTS = (
+    "(SELECT COUNT(*) FROM frames f WHERE f.source_id = s.id) AS frame_count,"
+    " (SELECT COUNT(*) FROM frames f WHERE f.source_id = s.id AND f.objects IS NOT NULL)"
+    " AS frame_object_count,"
+    " (SELECT COUNT(*) FROM frames f WHERE f.source_id = s.id AND f.review IS NOT NULL)"
+    " AS frame_reviewed_count"
+)
+
+
 def list_sources() -> list[dict]:
     return _all(
-        "SELECT s.*, (SELECT COUNT(*) FROM clips c WHERE c.source_id = s.id) AS clip_count"
-        " FROM sources s ORDER BY s.id DESC"
+        "SELECT s.*, (SELECT COUNT(*) FROM clips c WHERE c.source_id = s.id) AS clip_count,"
+        f" {_FRAME_COUNTS} FROM sources s ORDER BY s.id DESC"
     )
+
+
+def frame_counts(source_id: int) -> dict:
+    return _one(f"SELECT {_FRAME_COUNTS} FROM sources s WHERE s.id = ?", (source_id,)) or {}
 
 
 def set_proxy(source_id: int, state: str, proxy_path: str | None = None) -> None:
