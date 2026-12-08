@@ -1,0 +1,11 @@
+# Optional: object detection (server/detect.py). Install on top of requirements.txt:
+#   .venv/bin/pip install -r requirements-detect.txt
+# ultralytics brings torch (MPS on Apple silicon); coremltools lets the model
+# be exported once to CoreML so it runs on the Neural Engine; lap is what
+# ByteTrack needs (listed so ultralytics doesn't pip-install it mid-run).
+ultralytics
+coremltools
+lap
+# Ultralytics' CoreML export refuses newer numpy (and would otherwise try to
+# downgrade it at runtime, which detect.py turns off).
+numpy<=2.3.5

@@ -113,3 +113,30 @@ def embed_clip(clip_id: int) -> np.ndarray:
     vec = _unit(np.mean(vecs, axis=0))
     db.set_clip_embedding_if_range(clip_id, clip["in_t"], clip["out_t"], vec.tobytes())
     return vec
+
+
+# Key frames are grabbed scaled: CLIP sees 224 px on the short side and the
+# thumbnail is THUMB_H tall, so piping full 4K frames would only cost time.
+FRAME_GRAB_H = 480
+
+
+def grab_key_frame(frame: dict) -> Image.Image:
+    """The pixels of a key frame (a `db.get_frame` row), sized for embed_frame."""
+    src = db.get_source(frame["source_id"])
+    if src is None:
+        raise LookupError(f"source {frame['source_id']} is gone")
+    return media.grab_frame(src, frame["t"], (-2, min(FRAME_GRAB_H, src["height"])))
+
+
+def embed_frame(frame_id: int, im: Image.Image | None = None) -> np.ndarray:
+    """Compute and store a key frame's vector and thumbnail (one grab for both).
+
+    `im` is the frame already grabbed (the embed job prefetches them)."""
+    frame = db.get_frame(frame_id)
+    if frame is None:
+        raise LookupError(f"frame {frame_id} is gone")
+    if im is None:
+        im = grab_key_frame(frame)
+    vec = compute_embedding(im)
+    db.set_frame_embedding(frame_id, vec.tobytes(), media.write_frame_thumb(frame_id, im))
+    return vec

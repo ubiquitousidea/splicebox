@@ -21,6 +21,16 @@ downloaded to `data/models/` the first time clips are embedded. To reuse a copy
 you already have, put it at `data/models/clip_vit_b32_vision.onnx` or point
 `SPLICEBOX_CLIP_MODEL` at it.
 
+Object detection (optional, see **Key frames** below) needs Ultralytics:
+
+```sh
+.venv/bin/pip install -r requirements-detect.txt
+```
+
+That brings torch and coremltools, and pins `numpy<=2.3.5`, which Ultralytics'
+CoreML export requires. The YOLO weights (`yolo11s.pt`, or whatever
+`SPLICEBOX_YOLO_MODEL` names) download to `data/models/` on first use.
+
 Everything the app stores is under `data/`: `splicebox.db` (SQLite),
 `originals/`, `proxies/`, `cache/`, `models/`, `exports/`. Set `SPLICEBOX_DATA`
 to keep it somewhere else.
@@ -65,6 +75,39 @@ on the curve. Blue bands show the stretches above the threshold. **Merge gaps
 <** joins stretches that are close together, and **Min clip** drops short
 spikes. **Extract N clips** turns each band into a clip. Results are cached per
 source and rate, so reopening a source shows its curve right away.
+
+**Key frames.** Motion clips cut by a threshold tend to be too long, too short
+or dull. Key frames are single moments instead: you cull them on the map, then
+cut a clip around the ones worth keeping. Once a source has been analyzed for
+motion, the **Key frames** row under the motion controls previews motion
+peaks on the curve and the filmstrip (blue) as you change the settings:
+
+- **Window**: the slope of the motion curve comes from a moving linear
+  regression over this many seconds (the curve convolved with the regression
+  slope kernel, drawn faintly over the motion curve). A peak is where the slope
+  crosses zero going down. A wider window gives fewer, broader peaks.
+- **Prominence**: how far a peak has to rise above its surroundings, in log
+  units (0.7 is about twice the motion).
+- **Gap**: peaks closer together than this keep only the stronger one.
+- **Clip ≤**: the longest suggested clip around a peak. The suggestion runs
+  from where motion first rises halfway up the peak to where it falls back.
+
+**Extract N frames** stores them. Running it again with other settings replaces
+the unreviewed ones and keeps anything you've reviewed.
+
+**Objects** runs YOLO with ByteTrack over the video, only when you press
+**Detect objects**. A frame is flagged (green) where a new object appears:
+the birth of a track that lasts at least **Track ≥** seconds. A track that
+starts within a second after another of the same class was lost counts as the
+same object picked up again. On Apple silicon the model is exported once to
+CoreML and runs on the Neural Engine. On an M4 Pro that is about 150 frames/s,
+against about 50 on MPS, and decoding is the bottleneck: about 12× real time
+for 4K at the default 10 fps. Tracks are stored, so changing **Track ≥** later
+doesn't re-run the model.
+
+**Filter clips** has a **Clips | Frames** switch. In **Frames**, **Find
+frames…** does all of this for every video at once (analyzing motion first
+where needed). See **Reviewing frames** below.
 
 **Filter clips.** This is a map of every clip. Each clip is embedded with CLIP by averaging the vectors of 8
 frames sampled across it. Then t-SNE (or PCA) lays out the whole library, flat
@@ -111,6 +154,28 @@ been embedded and the map reloads.
 **Reset reviewed** makes kept clips unreviewed again; rejections stay. Review
 state is saved, so you can pick up where you left off.
 
+**Reviewing frames.** Switch the map to **Frames**. Every key frame is
+embedded with CLIP on its own and laid out like the clips, and `→`, `←`, `x`
+and `1`–`9` review frames just as they review clips. The side panel shows the
+frame's video looping over the suggested range, with YOLO's boxes drawn on it
+if the source has been searched for objects. Under it is a strip of frames
+around the moment, with the motion curve, other key frames as ticks and
+existing clips as orange bars.
+
+| key | action |
+| --- | --- |
+| drag on the strip | move the nearer of in / out |
+| `i` / `o` | in / out at the playhead |
+| `Enter` | cut in→out as a clip, mark the frame kept, go to the next frame |
+| `⇧Enter` | cut the clip and stay, to cut several around one frame |
+| `-` / `=` | widen / narrow the strip (±2 to ±30 s) |
+| `Esc` | back to the suggested range |
+| `space`, `,` `.` | play, step |
+
+The frame filter has prominence as a histogram, which detector found the
+frame, the kind of object, review state, and **hide frames inside a clip**,
+which hides moments you have already cut.
+
 **Filtering clips.** **Filters** in the map's toolbar shows or hides the filter
 bar above the map. Clip length (seconds) is a histogram on a log scale. Drag
 its left or right handle to set the shortest or longest clip shown, or type
@@ -152,11 +217,16 @@ server/
   render.py      export: Python-composited video + ffmpeg audio graph
   jobs.py        export jobs
   motion.py      per-frame motion analysis jobs (cached in SQLite)
+  peaks.py       motion peaks: moving-regression slope kernel, zero crossings, prominence
+  frames.py      key-frame extraction (peaks, new objects) and the library-wide job
+  detect.py      optional YOLO + ByteTrack (CoreML / MPS / CPU), births of new objects
 web/             vanilla JS modules; three.js from a CDN for the map
   tags.js        the tag chip editor shared by library, clipper and map
   timing.js, crop.js mirror timing.py / crop.py (tests check crop against a shared fixture)
   motion.js      motion threshold → clip ranges, default threshold (JS only, no Python twin)
   histfilter.js  the Filter clips range histograms (log axis, min / max handles)
+  keyframes.js   the Clipper's key-frame and object rows (settings shared with the map)
+  framepane.js   the map's side panel for a key frame: strip, in / out, cut a clip
 tests/           pytest; integration tests need ffmpeg, JS checks need node, the embedding test needs the model
 ```
 

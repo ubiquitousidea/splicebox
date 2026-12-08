@@ -3,6 +3,7 @@
 Run with:  .venv/bin/uvicorn server.main:app --reload
 """
 
+import json
 import math
 import shutil
 import threading
@@ -18,7 +19,8 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, FiniteFloat
 
-from . import crop, db, embed_job, jobs, labels, media, motion, projection, render, timing
+from . import (crop, db, detect, embed_job, frames, jobs, labels, media, motion, projection,
+               render, timing)
 
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 IMAGE_CLIP_SECONDS = 4.0
@@ -140,8 +142,10 @@ def upload_sources(files: list[UploadFile]):
 def delete_source(source_id: int):
     s = db.get_source(source_id) or _404("source")
     clips = db.list_clips(source_id)
+    key_frames = db.list_frames(source_id)
     db.delete_source(source_id)
-    for rel in [s["path"], s["proxy_path"], *[c["thumb_path"] for c in clips]]:
+    for rel in [s["path"], s["proxy_path"], *[c["thumb_path"] for c in clips],
+                *[f["thumb_path"] for f in key_frames]]:
         if rel:
             media.abs_path(rel).unlink(missing_ok=True)
     for ext in (".mp4", ".png"):
@@ -183,6 +187,29 @@ def filmstrip_image(source_id: int, n: int = 40):
     return FileResponse(path, media_type="image/jpeg")
 
 
+@app.get("/api/sources/{source_id}/strip")
+def strip_meta(source_id: int, t0: FiniteFloat, t1: FiniteFloat, n: int = Query(15, ge=1, le=60)):
+    """A filmstrip of [t0, t1] only: the frame pane's neighbourhood strip."""
+    s = db.get_source(source_id) or _404("source")
+    try:
+        _, meta = media.filmstrip(s, n, t0, t1)
+    except media.MediaError as exc:
+        raise HTTPException(500, str(exc))
+    meta["url"] = (f"/api/sources/{source_id}/strip.jpg?n={meta['n']}"
+                   f"&t0={meta['t0']:.4f}&t1={meta['t1']:.4f}")
+    return meta
+
+
+@app.get("/api/sources/{source_id}/strip.jpg")
+def strip_image(source_id: int, t0: FiniteFloat, t1: FiniteFloat, n: int = Query(15, ge=1, le=60)):
+    s = db.get_source(source_id) or _404("source")
+    try:
+        path, _ = media.filmstrip(s, n, t0, t1)
+    except media.MediaError as exc:
+        raise HTTPException(500, str(exc))
+    return FileResponse(path, media_type="image/jpeg")
+
+
 class MotionIn(BaseModel):
     stride: int = Field(ge=1, le=motion.MAX_STRIDE)
 
@@ -203,6 +230,87 @@ def get_motion(source_id: int, stride: int = Query(ge=1, le=motion.MAX_STRIDE)):
 @app.post("/api/sources/{source_id}/motion")
 def start_motion(source_id: int, body: MotionIn):
     return motion.start(_motion_source(source_id), body.stride)
+
+
+# ---------- key frames of one source (see frames.py) ----------
+
+class PeaksIn(BaseModel):
+    stride: int = Field(5, ge=1, le=motion.MAX_STRIDE)
+    window: FiniteFloat = Field(1.0, gt=0, le=30)
+    prominence: FiniteFloat = Field(0.4, ge=0, le=20)
+    gap: FiniteFloat = Field(2.0, ge=0, le=600)
+    max_len: FiniteFloat = Field(8.0, gt=0, le=600)
+
+    def params(self) -> frames.MotionParams:
+        return frames.MotionParams(**self.model_dump())
+
+
+class ObjectsIn(BaseModel):
+    fps: FiniteFloat = Field(10.0, gt=0, le=60)
+    conf: FiniteFloat = Field(0.35, gt=0, lt=1)
+    classes: list[str] = Field(default_factory=lambda: list(detect.DEFAULT_CLASSES), max_length=80)
+    min_track: FiniteFloat = Field(0.3, ge=0, le=60)
+    reacquire: FiniteFloat = Field(1.0, ge=0, le=60)
+
+    def params(self) -> frames.ObjectParams:
+        return frames.ObjectParams(**self.model_dump())
+
+
+@app.get("/api/sources/{source_id}/peaks")
+def get_peaks(source_id: int, stride: int = Query(5, ge=1, le=motion.MAX_STRIDE),
+              window: FiniteFloat = Query(1.0, gt=0, le=30),
+              prominence: FiniteFloat = Query(0.4, ge=0, le=20),
+              gap: FiniteFloat = Query(2.0, ge=0, le=600),
+              max_len: FiniteFloat = Query(8.0, gt=0, le=600)):
+    """The motion peaks these settings would extract (nothing is stored)."""
+    p = frames.MotionParams(stride, window, prominence, gap, max_len)
+    return frames.preview(_motion_source(source_id), p)
+
+
+@app.post("/api/sources/{source_id}/frames/motion")
+def extract_motion_frames(source_id: int, body: PeaksIn):
+    try:
+        return frames.extract_motion(_motion_source(source_id), body.params())
+    except LookupError as exc:
+        raise HTTPException(409, str(exc))
+
+
+@app.get("/api/sources/{source_id}/frames")
+def source_frames(source_id: int):
+    db.get_source(source_id) or _404("source")
+    return _frames_out(db.list_frames(source_id))
+
+
+@app.get("/api/detect/available")
+def detect_available():
+    return {"available": detect.available(), "hint": detect.INSTALL_HINT,
+            "model": detect.model_path().name, "classes": detect.DEFAULT_CLASSES}
+
+
+@app.get("/api/sources/{source_id}/objects")
+def get_objects(source_id: int):
+    _motion_source(source_id)
+    return frames.object_status(source_id)
+
+
+@app.post("/api/sources/{source_id}/objects")
+def start_objects(source_id: int, body: ObjectsIn):
+    """Run YOLO + ByteTrack over this video (only ever on request)."""
+    try:
+        return frames.start_objects(_motion_source(source_id), body.params())
+    except detect.Unavailable as exc:
+        raise HTTPException(409, str(exc))
+
+
+@app.get("/api/sources/{source_id}/tracks")
+def get_tracks(source_id: int, t0: FiniteFloat, t1: FiniteFloat):
+    """Tracked boxes in [t0, t1], for drawing over a frame."""
+    db.get_source(source_id) or _404("source")
+    data = frames.stored_tracks(source_id)
+    if data is None:
+        return {"available": False, "names": {}, "samples": []}
+    return {"available": True, "names": data.get("names", {}),
+            "samples": detect.boxes_between(data, t0, t1)}
 
 
 # ---------- clips ----------
@@ -454,15 +562,147 @@ def clip_map(method: str = "tsne", dims: int = 3):
 def clip_neighbors(clip_id: int, n: int = Query(8, ge=1, le=50)):
     """The embedded clips most like this one by CLIP cosine, best first."""
     db.get_clip(clip_id) or _404("clip")
-    vectors = db.get_clip_embeddings()
-    if clip_id not in vectors:
+    return _neighbors(db.get_clip_embeddings(), clip_id, n)
+
+
+# ---------- key frames: map and review ----------
+
+def _fmt_t(t: float) -> str:
+    m, sec = divmod(t, 60)
+    return f"{int(m)}:{sec:05.2f}"
+
+
+def _frames_out(rows: list[dict]) -> list[dict]:
+    clips: dict[int, list[tuple[float, float]]] = {}
+    for c in db.list_clips():
+        clips.setdefault(c["source_id"], []).append((c["in_t"], c["out_t"]))
+    out = []
+    for f in rows:
+        f = dict(f)
+        f.pop("thumb_path", None)
+        f["embedded"] = bool(f["embedded"])
+        f["objects"] = json.loads(f["objects"]) if f["objects"] else []
+        f["thumb_url"] = f"/api/frames/{f['id']}/thumb.jpg"
+        f["name"] = f"{Path(f['source_name']).stem} @ {_fmt_t(f['t'])}"
+        f["covered"] = any(a <= f["t"] <= b for a, b in clips.get(f["source_id"], ()))
+        out.append(f)
+    return out
+
+
+def _frame_out(frame_id: int) -> dict:
+    return _frames_out([db.get_frame(frame_id) or _404("frame")])[0]
+
+
+class ExtractAllIn(BaseModel):
+    motion: PeaksIn = Field(default_factory=PeaksIn)
+    detect: bool = False
+    objects: ObjectsIn = Field(default_factory=ObjectsIn)
+
+
+@app.post("/api/frames/extract-all")
+def extract_all(body: ExtractAllIn):
+    """Motion peaks (and, if asked, new objects) in every video, in the background."""
+    try:
+        return frames.start_library(body.motion.params(),
+                                    body.objects.params() if body.detect else None)
+    except detect.Unavailable as exc:
+        raise HTTPException(409, str(exc))
+
+
+@app.get("/api/frames/extract-all")
+def extract_all_status():
+    return frames.library_status()
+
+
+@app.get("/api/frames/map")
+def frame_map(method: str = "tsne", dims: int = 3):
+    """Every embedded key frame as a point, like /api/clips/map."""
+    if method not in projection.METHODS:
+        raise HTTPException(400, f"unknown method {method!r}")
+    if dims not in projection.DIMS:
+        raise HTTPException(400, f"dims must be one of {projection.DIMS}")
+    rows = db.list_frames()
+    vectors = db.get_frame_embeddings()
+    done = [f for f in rows if f["id"] in vectors]
+    pending = len(rows) - len(done)
+    if pending:
+        embed_job.start()
+    if not done:
+        return {"method": method, "dims": dims, "points": [], "layout": None, "pending": pending}
+    stacked = np.vstack([np.frombuffer(vectors[f["id"]], dtype=np.float32) for f in done])
+    coords, layout = projection.projected(stacked, [f["id"] for f in done], method, dims, "frames")
+    points = []
+    for out, (x, y, z) in zip(_frames_out(done), coords):
+        out.update(x=float(x), y=float(y), z=float(z))
+        points.append(out)
+    return {"method": method, "dims": dims, "points": points, "layout": layout, "pending": pending}
+
+
+@app.post("/api/frames/review/reset")
+def reset_frame_review():
+    """Make every kept frame unreviewed again. Rejections stay."""
+    return {"ok": True, "cleared": db.reset_kept_frames()}
+
+
+@app.get("/api/frames/{frame_id}")
+def get_frame(frame_id: int):
+    return _frame_out(frame_id)
+
+
+@app.delete("/api/frames/{frame_id}")
+def delete_frame(frame_id: int):
+    f = db.get_frame(frame_id) or _404("frame")
+    db.delete_frame(frame_id)
+    if f["thumb_path"]:
+        media.abs_path(f["thumb_path"]).unlink(missing_ok=True)
+    return {"ok": True}
+
+
+@app.put("/api/frames/{frame_id}/review")
+def put_frame_review(frame_id: int, body: ReviewIn):
+    db.get_frame(frame_id) or _404("frame")
+    reason = (db.normalize_tags([body.reason]) or [None])[0] if body.reason else None
+    db.set_frame_review(frame_id, body.review, reason)
+    return _frame_out(frame_id)
+
+
+@app.get("/api/frames/{frame_id}/thumb.jpg")
+def frame_thumb(frame_id: int):
+    f = db.get_frame(frame_id) or _404("frame")
+    if not f["thumb_path"] or not media.abs_path(f["thumb_path"]).is_file():
+        _404("thumbnail")
+    return FileResponse(media.abs_path(f["thumb_path"]), media_type="image/jpeg")
+
+
+@app.get("/api/frames/{frame_id}/labels")
+def frame_labels(frame_id: int, n: int = Query(5, ge=1, le=50)):
+    db.get_frame(frame_id) or _404("frame")
+    blob = db.get_frame_embedding(frame_id)
+    if blob is None:
+        embed_job.start()
+        return {"available": labels.vocabulary() is not None, "pending": True, "labels": []}
+    found = labels.nearest(np.frombuffer(blob, dtype=np.float32), n)
+    if found is None:
+        return {"available": False, "pending": False, "labels": []}
+    return {"available": True, "pending": False,
+            "labels": [{"text": t, "score": round(s, 4)} for t, s in found]}
+
+
+@app.get("/api/frames/{frame_id}/neighbors")
+def frame_neighbors(frame_id: int, n: int = Query(8, ge=1, le=50)):
+    db.get_frame(frame_id) or _404("frame")
+    return _neighbors(db.get_frame_embeddings(), frame_id, n)
+
+
+def _neighbors(vectors: dict[int, bytes], item_id: int, n: int) -> dict:
+    if item_id not in vectors:
         embed_job.start()
         return {"pending": True, "neighbors": []}
     # Vectors of another width (a model change mid-library) can't be compared.
-    width = len(vectors[clip_id])
+    width = len(vectors[item_id])
     ids = [i for i, b in vectors.items() if len(b) == width]
     stacked = np.vstack([np.frombuffer(vectors[i], dtype=np.float32) for i in ids])
-    found = projection.nearest_clips(ids, stacked, clip_id, n)
+    found = projection.nearest_clips(ids, stacked, item_id, n)
     return {"pending": False, "neighbors": [{"id": i, "score": round(s, 4)} for i, s in found]}
 
 

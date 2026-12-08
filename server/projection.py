@@ -57,17 +57,21 @@ def project(vectors: np.ndarray, method: str, dims: int = 3) -> np.ndarray:
 
 
 def projected(
-    vectors: np.ndarray, ids: list[int], method: str, dims: int = 3
+    vectors: np.ndarray, ids: list[int], method: str, dims: int = 3, subject: str = "clips"
 ) -> tuple[np.ndarray, str]:
     key = hashlib.blake2b(digest_size=16)
-    key.update(f"{_VERSION}:{method}:{dims}:".encode())
+    # Clips hash as they did before frames existed, so their cached fits survive.
+    tag = "" if subject == "clips" else f"{subject}:"
+    key.update(f"{_VERSION}:{tag}{method}:{dims}:".encode())
     key.update(np.asarray(ids, dtype=np.int64).tobytes())
     key.update(vectors.tobytes())
     fingerprint = key.hexdigest()
 
-    # One cached fit per (method, dims). 3D keeps the bare method name it was
-    # stored under before 2D existed.
+    # One cached fit per (subject, method, dims). Clips in 3D keep the bare
+    # method name they were stored under before 2D and frames existed.
     slot = method if dims == 3 else f"{method}-{dims}d"
+    if subject != "clips":
+        slot = f"{subject}-{slot}"
     row = db.get_projection(slot)
     if row and row["fingerprint"] == fingerprint:
         coords = np.frombuffer(row["coords"], dtype=np.float32).reshape(-1, 3)
@@ -82,9 +86,10 @@ def projected(
 def nearest_clips(
     ids: list[int], vectors: np.ndarray, clip_id: int, n: int
 ) -> list[tuple[int, float]]:
-    """The `n` clips most like `clip_id` by cosine, best first, itself left out.
+    """The `n` clips (or key frames) most like `clip_id` by cosine, best first,
+    itself left out.
 
-    Clip vectors are stored L2-normalized (embed.py), so a dot product is the
+    Vectors are stored L2-normalized (embed.py), so a dot product is the
     cosine. `clip_id` must be one of `ids`.
     """
     i = ids.index(clip_id)

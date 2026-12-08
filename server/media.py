@@ -347,10 +347,19 @@ def clip_sample_times(in_t: float, out_t: float, k: int = 8) -> list[float]:
 def write_clip_thumb(clip: dict, src: dict) -> str:
     frame = grab_frame(src, (clip["in_t"] + clip["out_t"]) / 2,
                        (-2, min(THUMB_H, src["height"])))
-    frame.thumbnail((THUMB_H * 4, THUMB_H))
-    dest = db.CACHE_DIR / "thumbs" / f"clip_{clip['id']}.jpg"
+    return _save_thumb(frame, f"clip_{clip['id']}.jpg")
+
+
+def write_frame_thumb(frame_id: int, im: Image.Image) -> str:
+    """A key frame's thumbnail, from a frame already grabbed (for its embedding)."""
+    return _save_thumb(im.copy(), f"frame_{frame_id}.jpg")
+
+
+def _save_thumb(im: Image.Image, name: str) -> str:
+    im.thumbnail((THUMB_H * 4, THUMB_H))
+    dest = db.CACHE_DIR / "thumbs" / name
     dest.parent.mkdir(parents=True, exist_ok=True)
-    frame.save(dest, quality=85)
+    im.save(dest, quality=85)
     return rel_path(dest)
 
 
@@ -382,20 +391,29 @@ def _tile(src: dict, t: float, size: tuple[int, int]) -> Image.Image | None:
         return None
 
 
-def filmstrip(src: dict, n: int) -> tuple[Path, dict]:
+def filmstrip(src: dict, n: int, t0: float | None = None,
+              t1: float | None = None) -> tuple[Path, dict]:
     """A horizontal sprite of `n` evenly spaced frames, plus its geometry.
 
-    One input seek per tile, in parallel. A single `fps → tile` pass looks
-    cheaper but decodes every frame of the file: 50 s for an 11-minute 4K
-    clip, against ~0.2 s per seek. Cached per (source, n); the strip is a pure
-    function of both.
+    Tile i shows the centre of the i-th of n equal slices of [t0, t1] (the
+    whole source by default; a window is clamped to it). One input seek per
+    tile, in parallel. A single `fps → tile` pass looks cheaper but decodes
+    every frame of the file: 50 s for an 11-minute 4K clip, against ~0.2 s per
+    seek. Cached per (source, n, window); the strip is a pure function of them.
     """
     n = max(1, min(int(n), 200))
     tile_h = FILMSTRIP_H
     tile_w = max(2, round(tile_h * src["width"] / src["height"] / 2) * 2)
-    dest = db.CACHE_DIR / "filmstrips" / f"{src['id']}_{n}.jpg"
-    meta = {"n": n, "tile_w": tile_w, "tile_h": tile_h,
-            "times": [src["duration"] * (i + 0.5) / n for i in range(n)]}
+    whole = t0 is None and t1 is None
+    a = 0.0 if t0 is None else max(0.0, min(float(t0), src["duration"]))
+    b = src["duration"] if t1 is None else max(a, min(float(t1), src["duration"]))
+    if not whole and a == 0.0 and b == src["duration"]:
+        whole = True
+    # Window strips share the `{id}_` prefix, so delete_source's glob finds them.
+    name = f"{src['id']}_{n}.jpg" if whole else f"{src['id']}_{n}_{round(a * 1000)}_{round(b * 1000)}.jpg"
+    dest = db.CACHE_DIR / "filmstrips" / name
+    meta = {"n": n, "tile_w": tile_w, "tile_h": tile_h, "t0": a, "t1": b,
+            "times": [a + (b - a) * (i + 0.5) / n for i in range(n)]}
     if dest.is_file():
         return dest, meta
     with _strip_lock_for(dest):
