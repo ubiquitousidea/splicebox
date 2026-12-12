@@ -335,6 +335,7 @@ def _clip_out(c: dict, tags: list[str] | None = None) -> dict:
     c["duration"] = c["out_t"] - c["in_t"]
     c["embedded"] = bool(c["embedded"])
     c["favorite"] = bool(c["favorite"])
+    c["captured_at"] = c.get("captured_at") or None  # the source's; '' = none found
     c["thumb_url"] = f"/api/clips/{c['id']}/thumb.jpg"
     c["tags"] = tags if tags is not None else db.tags_for_clips([c["id"]])[c["id"]]
     return c
@@ -739,6 +740,12 @@ class AppendIn(BaseModel):
     clip_id: int
 
 
+class FromClipsIn(BaseModel):
+    clip_ids: list[int] = Field(min_length=1)
+    name: str | None = None
+    xfade: FiniteFloat = Field(0.5, ge=0)  # web/timeline.js DEFAULT_XFADE
+
+
 class CropKey(BaseModel):
     t: FiniteFloat = Field(ge=0)
     cx: FiniteFloat
@@ -774,6 +781,22 @@ def list_timelines():
 @app.post("/api/timelines")
 def create_timeline(body: TimelineIn):
     return _timeline_out(db.add_timeline(**body.model_dump()))
+
+
+@app.post("/api/timelines/from-clips")
+def timeline_from_clips(body: FromClipsIn):
+    """A new timeline of these clips in the order they were filmed (see
+    `timing.chrono_key`), with a `xfade`-second cross-fade at every join,
+    clamped like any other."""
+    ids = list(dict.fromkeys(body.clip_ids))
+    clips = [db.get_clip(i) or _404(f"clip {i}") for i in ids]
+    clips.sort(key=timing.chrono_key)
+    name = (body.name or "").strip()
+    if not name:
+        n = sum(t["name"].startswith("Chronological") for t in db.list_timelines())
+        name = f"Chronological {n + 1}"
+    tl_id = db.add_timeline(**TimelineIn(name=name).model_dump())
+    return _store_items(tl_id, [{"clip_id": c["id"], "xfade_in": body.xfade} for c in clips])
 
 
 @app.get("/api/timelines/{timeline_id}")

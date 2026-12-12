@@ -187,6 +187,16 @@ no real length, so the length filter lets them through. **Clear filters** shows
 everything again. The filters, and whether the bar is open, are remembered
 between visits.
 
+**Building a timeline from clips.** **Build timeline** in the map's toolbar
+makes a new timeline from the clips the filter shows (say, kept favorites),
+in the order they were filmed, with a 0.5 s cross-fade at every join. Order
+comes from each video's capture date plus the clip's in point, so clips from
+two cameras at the same event interleave. Clips from videos with no capture
+date go at the end. To use only some of the shown clips, `⌘`-click (or
+Ctrl-click) them on the map or in the grid: picked clips get a green ring, and
+the button switches to "from N picked". `Esc` or **×** clears the picks. The
+new timeline opens in **Timeline**, and your other timelines are left alone.
+
 **Timeline.** Each timeline has its own aspect ratio, height and frame rate.
 - Drag nodes to reorder them.
 - Click a `cut` pill to add a cross-fade. Drag it to change the length, and

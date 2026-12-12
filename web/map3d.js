@@ -29,6 +29,11 @@
 // Favorites: the heart by the selected clip's name (or on a grid cell), or `f`,
 // toggles a clip's favorite. It is independent of review.
 //
+// Build timeline (toolbar, clips only): a new timeline of the clips the filter
+// shows, in the order they were filmed, with a cross-fade at every join
+// (POST /api/timelines/from-clips). ⌘/Ctrl-click a clip (or grid cell) to pick
+// it instead; with picks, only the shown picks are used. Esc clears them.
+//
 // Preview: space plays / pauses the selected clip, `,` / `.` step one frame
 // and ⇧, / ⇧. one second. Playback loops the clip's in→out range.
 //
@@ -48,7 +53,7 @@ import { LineGeometry } from "three/addons/lines/LineGeometry.js";
 import { LineSegmentsGeometry } from "three/addons/lines/LineSegmentsGeometry.js";
 import { LineMaterial } from "three/addons/lines/LineMaterial.js";
 import { api, $, el, fmtTime, toast } from "./api.js";
-import { state, on, emit, addClipToTimeline } from "./state.js";
+import { state, on, emit, addClipToTimeline, buildChronoTimeline } from "./state.js";
 import { tagEditor } from "./tags.js";
 import { rangeHistogram, roundSig } from "./histfilter.js";
 import * as framePane from "./framepane.js";
@@ -61,6 +66,7 @@ const VIEW_2D = SCALE * 1.15; // half the visible height of the 2D map at zoom 1
 const BG = 0x0d0f12;
 const ACCENT = 0xf0a63a;
 const ACCENT_2 = 0x3aa0f0;
+const PICK = 0x4cc38a; // --in
 
 let renderer, scene, camera, controls, raycaster, group, frame, overlay;
 let method = "tsne";
@@ -69,6 +75,8 @@ let layout = null;      // fingerprint of the fit on screen
 let sprites = [];       // THREE.Sprite, each with .userData.point
 let hovered = null;
 let selected = null;
+const picked = new Set(); // clip ids ⌘-clicked for "Build timeline"
+let showView = null;      // from app.js
 let running = false;
 let raf = null;
 let statusTimer = null;
@@ -180,7 +188,8 @@ const SPLIT_KEY = "splicebox.mapSplit";
 // or no selection.
 let cur = null;
 
-export function init() {
+export function init(ctx = {}) {
+  showView = ctx.showView ?? null;
   const wrap = $("map-canvas-wrap");
   renderer = new THREE.WebGLRenderer({ antialias: true });
   renderer.setPixelRatio(window.devicePixelRatio);
@@ -205,9 +214,11 @@ export function init() {
   canvas.addEventListener("pointerup", (e) => {
     if (!down || Math.hypot(e.clientX - down.x, e.clientY - down.y) > 4) return;
     const hit = pick(e);
-    if (hit) select(hit, false); // a click never moves the view
+    if (hit && (e.metaKey || e.ctrlKey)) togglePick(hit.userData.point);
+    else if (hit) select(hit, false); // a click never moves the view
   });
   canvas.addEventListener("dblclick", async (e) => {
+    if (e.metaKey || e.ctrlKey) return; // two quick ⌘-clicks pick and unpick
     const hit = pick(e);
     if (!hit || isFramePoint(hit.userData.point)) return;
     const p = hit.userData.point;
@@ -269,6 +280,11 @@ export function init() {
 export function onKey(e) {
   // The frame pane's own keys: playback, in / out, Enter to cut a clip.
   if (selected && isFramePoint(selected.userData.point) && framePane.onKey(e)) return;
+  if (e.key === "Escape" && picked.size) {
+    e.preventDefault();
+    clearPicks();
+    return;
+  }
   // e.code, because Shift turns `,` / `.` into `<` / `>` in e.key.
   if (e.key === " " || e.code === "Comma" || e.code === "Period") {
     e.preventDefault();
@@ -316,6 +332,8 @@ function initToolbar() {
     }
   };
   segs("map-subject", "subject", subject, setSubject);
+  $("map-build").onclick = () => buildTimeline();
+  $("map-picks-clear").onclick = () => clearPicks();
   segs("map-method", "method", method, (m) => { method = m; load(); });
   segs("map-dims", "dims", grid ? "grid" : dims, (d) => {
     const nextGrid = d === "grid";
@@ -365,6 +383,7 @@ function setSubject(v) {
   if (v === subject) return;
   subject = v;
   store.set(SUBJECT_KEY, v);
+  picked.clear();
   filter = filters[subject];
   clearSelected();
   layout = null;
@@ -473,9 +492,9 @@ function setupCamera() {
 }
 
 const HELP = {
-  2: "Drag to pan, scroll to zoom. Click a clip to preview it; double-click to add it to the timeline.",
-  3: "Drag to orbit round the middle of the layout, scroll to zoom, right-drag to pan. Click a clip to preview it; double-click to add it to the timeline.",
-  grid: "Click a clip to center it, hover to play it; double-click to add it to the timeline.",
+  2: "Drag to pan, scroll to zoom. Click a clip to preview it; double-click to add it to the timeline. ⌘-click to pick it for Build timeline.",
+  3: "Drag to orbit round the middle of the layout, scroll to zoom, right-drag to pan. Click a clip to preview it; double-click to add it to the timeline. ⌘-click to pick it for Build timeline.",
+  grid: "Click a clip to center it, hover to play it; double-click to add it to the timeline. ⌘-click to pick it for Build timeline.",
   frames: "Each point is one key frame. Select one, set in / out on the strip of frames around it, and press Enter to cut a clip and move on.",
 };
 
@@ -793,9 +812,64 @@ async function load() {
 }
 
 function renderCount() {
+  renderBuild();
   if (embedPending || !sprites.length) return;
   const shown = sprites.filter((s) => s.visible).length;
   $("map-status").textContent = `${shown} of ${sprites.length} shown`;
+}
+
+// ---------- build a timeline from picked or shown clips ----------
+
+// The clips "Build timeline" would use: the shown picks, or with none picked,
+// every shown clip.
+function buildIds() {
+  const shown = sprites.filter((s) => s.visible && !isFramePoint(s.userData.point));
+  const picks = shown.filter((s) => picked.has(s.userData.point.id));
+  return { ids: (picked.size ? picks : shown).map((s) => s.userData.point.id), picking: picked.size > 0 };
+}
+
+function renderBuild() {
+  const btn = $("map-build");
+  const { ids, picking } = buildIds();
+  btn.textContent = `Build timeline from ${ids.length} ${picking ? "picked" : "shown"}`;
+  btn.disabled = !ids.length || embedPending;
+  btn.title = picking
+    ? "A new timeline of the picked clips the filter shows, in the order they were filmed, with cross-fades"
+    : "A new timeline of every clip the filter shows, in the order they were filmed, with cross-fades. ⌘-click clips to pick a few instead.";
+  $("map-picks-clear").hidden = !picking;
+}
+
+function togglePick(p) {
+  if (isFramePoint(p)) return;
+  if (picked.has(p.id)) picked.delete(p.id); else picked.add(p.id);
+  for (const s of sprites) emphasize(s);
+  renderOverlay();
+  renderGrid();
+  renderBuild();
+}
+
+function clearPicks() {
+  picked.clear();
+  for (const s of sprites) emphasize(s);
+  renderOverlay();
+  renderGrid();
+  renderBuild();
+}
+
+async function buildTimeline() {
+  const { ids } = buildIds();
+  if (!ids.length) return;
+  const btn = $("map-build");
+  btn.disabled = true;
+  try {
+    const tl = await buildChronoTimeline(ids);
+    toast(`Built “${tl.name}” from ${tl.items.length} clip${tl.items.length === 1 ? "" : "s"}`);
+    picked.clear();
+    if (showView) showView("timeline");
+    else { for (const s of sprites) emphasize(s); renderOverlay(); renderGrid(); }
+  } finally {
+    renderBuild();
+  }
 }
 
 async function pollEmbedding(pending) {
@@ -922,8 +996,9 @@ function applyReviewLook(s) {
 function emphasize(s) {
   if (!s) return;
   const related = neighborIds.has(s.userData.point.id);
+  const lifted = related || picked.has(s.userData.point.id);
   fitSprite(s, s === selected ? 1.6 : s === hovered ? 1.3 : related ? 1.15 : 1);
-  s.renderOrder = s === selected || s === hovered ? 2 : related ? 1 : 0;
+  s.renderOrder = s === selected || s === hovered ? 2 : lifted ? 1 : 0;
   const o = s.userData.outline;
   if (o) {
     const pad = spriteSize() * 0.12;
@@ -946,10 +1021,11 @@ function lerpColor(t, from, to) {
   return new THREE.Color(from).lerp(new THREE.Color(to), t);
 }
 
-// Rings round the selection and its neighbours, lines to the neighbours, the
-// review path and the dashed next step. Rebuilt from scratch: it is small.
-// Draw order (renderOrder): clips 0 < lines 0.25 < neighbour rings 0.5 <
-// neighbours 1 < selection ring 1.5 < selection and hovered clip 2.
+// Rings round the selection, its neighbours and the picked clips, lines to the
+// neighbours, the review path and the dashed next step. Rebuilt from scratch:
+// it is small. A clip gets one ring: selection over pick over neighbour.
+// Draw order (renderOrder): clips 0 < lines 0.25 < neighbour and pick rings 0.5
+// < neighbours and picks 1 < selection ring 1.5 < selection and hovered clip 2.
 function renderOverlay() {
   for (const s of sprites) delete s.userData.outline;
   for (const o of [...overlay.children]) {
@@ -961,16 +1037,22 @@ function renderOverlay() {
   const at = (s) => [s.position.x, s.position.y, s.position.z];
 
   if (showPath) renderPath(at);
-  if (!selected) return;
 
   const ring = (s, color) => {
+    if (s.userData.outline) {
+      s.userData.outline.material.color.set(color);
+      return;
+    }
     const o = new THREE.Sprite(new THREE.SpriteMaterial({ color, depthWrite: false }));
     s.userData.outline = o;
     overlay.add(o);
     emphasize(s);
   };
-  ring(selected, ACCENT);
-  if (neighbors.id !== selected.userData.point.id) return;
+  const ringPicks = () => {
+    for (const s of sprites) if (s.visible && picked.has(s.userData.point.id)) ring(s, PICK);
+  };
+  if (!selected) { ringPicks(); return; }
+  if (neighbors.id !== selected.userData.point.id) { ringPicks(); ring(selected, ACCENT); return; }
 
   const positions = [], colors = [];
   const list = related();
@@ -991,6 +1073,8 @@ function renderOverlay() {
     lines.renderOrder = 0.25;
     overlay.add(lines);
   }
+  ringPicks();
+  ring(selected, ACCENT);
 }
 
 // The reviewed clips in review order, faint → bright, then a dashed step to
@@ -1368,10 +1452,12 @@ function gridCell() {
   const c = { root: el("div", { class: "cell blank" }), key: null, s: null, p: null, video: null };
   c.root.addEventListener("click", (e) => {
     if (e.detail > 1 || !c.s) return;
+    if (e.metaKey || e.ctrlKey) { togglePick(c.p); return; }
     gridClicked = c.p;
     if (c.s !== selected) select(c.s);
   });
-  c.root.addEventListener("dblclick", async () => {
+  c.root.addEventListener("dblclick", async (e) => {
+    if (e.metaKey || e.ctrlKey) return;
     const p = gridClicked;
     if (!p || isFramePoint(p)) return;
     await addClipToTimeline(p.id);
@@ -1408,7 +1494,8 @@ function fillCell(c, it, center) {
       c.root.append(el("div", { class: "hint" }, "…"));
     }
   }
-  c.root.className = `cell${center ? " center" : ""}${p ? "" : " blank"}${p?.review ? ` ${p.review}` : ""}`;
+  c.root.className = `cell${center ? " center" : ""}${p ? "" : " blank"}${p?.review ? ` ${p.review}` : ""}`
+    + (p && picked.has(p.id) ? " picked" : "");
   if (!p) { c.root.removeAttribute("title"); return; }
   const dur = isFramePoint(p) ? fmtTime(p.t) : `${p.duration.toFixed(1)} s`;
   setHeart(c.root.querySelector(".fav"), !!p.favorite);

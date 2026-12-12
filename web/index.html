@@ -159,12 +159,17 @@
             </div>
           </div>
           <span id="map-status" class="hint"></span>
+          <div class="row build-wrap" data-only="clips">
+            <button id="map-build">Build timeline</button>
+            <button id="map-picks-clear" title="Clear the picked clips (Esc)" aria-label="Clear the picked clips" hidden>×</button>
+          </div>
           <div class="help-tip" tabindex="0" aria-label="Mouse and keyboard help">?
             <div class="help-pop" role="tooltip">
               <p id="map-help"></p>
               <p class="keys"><kbd>→</kbd> next nearby unreviewed · <kbd>←</kbd> back<br>
                 <kbd>x</kbd> reject / un-reject · <kbd>1</kbd>–<kbd>9</kbd> reject with reason<br>
                 <kbd>f</kbd> favorite / unfavorite<br>
+                <kbd>⌘</kbd>-click pick for Build timeline · <kbd>Esc</kbd> clear picks<br>
                 <kbd>s</kbd> split at playhead · <kbd>space</kbd> play<br>
                 <kbd>,</kbd><kbd>.</kbd> frame · <kbd>⇧</kbd>+<kbd>,</kbd><kbd>.</kbd> 1 s</p>
               <p class="keys" data-only="frames" hidden>Frames: <kbd>i</kbd> <kbd>o</kbd> in / out at playhead ·
