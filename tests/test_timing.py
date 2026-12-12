@@ -94,3 +94,27 @@ def test_javascript_active_matches_python():
             assert jl["index"] == pl.index
             assert jl["localT"] == pytest.approx(pl.local_t, abs=1e-9)
             assert jl["weight"] == pytest.approx(pl.weight, abs=1e-9)
+
+
+def clip(source_id, in_t, captured_at):
+    return {"source_id": source_id, "in_t": in_t, "captured_at": captured_at}
+
+
+def test_chrono_key_interleaves_overlapping_sources():
+    a = clip(1, 0.0, "2024-05-01T10:00:00+00:00")
+    b = clip(2, 0.0, "2024-05-01T10:00:30+00:00")
+    a_late = clip(1, 60.0, "2024-05-01T10:00:00+00:00")
+    a_mid = clip(1, 10.0, "2024-05-01T10:00:00+00:00")
+    order = sorted([a_late, b, a_mid, a], key=timing.chrono_key)
+    assert order == [a, a_mid, b, a_late]
+
+
+def test_chrono_key_compares_offsets_and_puts_undated_last():
+    # 10:00-07:00 is 17:00 UTC, so after 12:00Z.
+    west = clip(1, 0.0, "2024-05-01T10:00:00-07:00")
+    utc = clip(2, 0.0, "2024-05-01T12:00:00+00:00")
+    none_ = clip(3, 5.0, None)
+    empty = clip(3, 1.0, "")
+    junk = clip(4, 0.0, "not a date")
+    order = sorted([junk, none_, west, empty, utc], key=timing.chrono_key)
+    assert order == [utc, west, empty, none_, junk]

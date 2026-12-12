@@ -62,3 +62,13 @@ export function isTyping(e) {
   return t instanceof HTMLInputElement || t instanceof HTMLTextAreaElement ||
     t instanceof HTMLSelectElement || t?.isContentEditable;
 }
+
+// A new timeline of these clips in the order they were filmed, with a
+// cross-fade at every join (the server sorts and clamps). Becomes the active one.
+export async function buildChronoTimeline(clipIds) {
+  const tl = await api.post("/api/timelines/from-clips", { clip_ids: clipIds });
+  await loadTimelines();
+  setTimeline(tl.id);
+  emit("timeline", tl);
+  return tl;
+}

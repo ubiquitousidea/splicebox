@@ -177,6 +177,9 @@ main { flex: 1; min-height: 0; position: relative; }
 #map-toolbar .seg button { padding: 3px 10px; }
 #map-filters-toggle { padding: 3px 10px; }
 #map-filters-toggle.filtering { border-color: var(--accent-2); color: #a9d4f7; }
+#map-toolbar .build-wrap { gap: 4px; }
+#map-toolbar .build-wrap[hidden] { display: none; }
+#map-picks-clear { padding: 3px 8px; }
 #map-toolbar > #map-status { margin-left: auto; flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 #map-method[hidden] { display: none; }
 /* The map's mouse and keyboard help: a "?" badge that opens on hover or focus. */
@@ -236,6 +239,7 @@ main { flex: 1; min-height: 0; position: relative; }
 }
 #map-grid .cell:hover { border-color: var(--accent-2); }
 #map-grid .cell.center { border-color: var(--accent); cursor: default; }
+#map-grid .cell.picked:not(.center) { border-color: var(--in); }
 #map-grid .cell.blank { background: var(--panel); border-color: transparent; cursor: default; }
 #map-grid .cell img, #map-grid .cell video {
   position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain;

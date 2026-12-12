@@ -310,7 +310,8 @@ _CLIP_COLS = (
     "c.id, c.source_id, c.name, c.in_t, c.out_t, c.thumb_path, c.created_at,"
     " c.embedding IS NOT NULL AS embedded, c.review, c.reject_reason, c.reviewed_at,"
     " c.favorite,"
-    " s.kind, s.width, s.height, s.fps, s.has_audio, s.file_size AS source_size"
+    " s.kind, s.width, s.height, s.fps, s.has_audio, s.file_size AS source_size,"
+    " s.captured_at"
 )
 
 

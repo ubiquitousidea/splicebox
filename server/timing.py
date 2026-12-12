@@ -13,6 +13,7 @@ agree about which frame is on screen, so change both together.
 """
 
 from dataclasses import dataclass
+from datetime import datetime
 
 
 def item_duration(item: dict) -> float:
@@ -36,6 +37,22 @@ def clamp_xfades(items: list[dict], fps: float) -> list[float]:
         cap = min(prev_dur - out[i - 1], item_duration(it)) - frame
         out.append(round(max(0.0, min(float(it.get("xfade_in") or 0.0), cap)), 4))
     return out
+
+
+def chrono_key(clip: dict) -> tuple:
+    """Sort key putting clips in the order they were filmed.
+
+    A clip's moment is its source's capture time plus its in point, so clips
+    from two cameras at one event interleave. A naive capture time counts as
+    local time, as `Date.parse` reads it in the library. Clips whose source
+    has no usable capture date go last, by source and then in point.
+    """
+    in_t = float(clip["in_t"])
+    try:
+        at = datetime.fromisoformat(clip.get("captured_at") or "").timestamp()
+    except (TypeError, ValueError, OverflowError, OSError):
+        return (1, 0.0, clip["source_id"], in_t)
+    return (0, at + in_t, clip["source_id"], in_t)
 
 
 def starts(items: list[dict]) -> tuple[list[float], float]:
